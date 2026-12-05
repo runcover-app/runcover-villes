@@ -1,0 +1,33 @@
+name: Export des communes
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version du jeu de données
+        default: v1
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Exporter et vérifier
+        env:
+          DATASET_VERSION: ${{ inputs.version }}
+        run: node scripts/export.mjs
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.version }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Communes $TAG" --notes "Rues et îlots par commune, version $TAG."
+          ls dist/*.json.gz | xargs -n 50 gh release upload "$TAG" --clobber
+          gh release upload "$TAG" dist/manifest.json --clobber
