@@ -1,6 +1,8 @@
-// Exporte chaque commune de Runcover en un fichier compressé, depuis le serveur, avec la clé
+// Exporte les communes de Runcover en fichiers compressés, depuis le serveur, avec la clé
 // publique de l'app (aucune clé secrète). Chaque fichier est vérifié contre la liste de
 // référence du serveur : nombre de rues, longueur totale, nombre d'îlots.
+// MODE=pending (par défaut) : seulement les communes pas encore publiées, ajoutées à la
+// publication existante. MODE=all : tout refaire.
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
@@ -8,6 +10,8 @@ import { gzipSync } from 'node:zlib';
 const URL_BASE = process.env.SUPABASE_URL ?? 'https://wwbjvoniqckdnsmzgimd.supabase.co';
 const KEY = process.env.SUPABASE_PUBLISHABLE_KEY ?? 'sb_publishable_s9aQTA2YJzVxedVTWZtfnA_HRxrVTu8';
 const VERSION = process.env.DATASET_VERSION ?? 'v1';
+const MODE = process.env.MODE ?? 'pending';
+const RELEASE = `https://github.com/${process.env.GITHUB_REPOSITORY ?? 'runcover-app/runcover-villes'}/releases/download/${VERSION}`;
 const OUT = 'dist';
 const PAGE = 2000;
 
@@ -43,7 +47,20 @@ async function pages(name, code) {
 }
 
 mkdirSync(OUT, { recursive: true });
-const list = await rpc('city_export_list', {});
+const list = await rpc(MODE === 'all' ? 'city_export_list' : 'city_export_pending', {});
+if (list.length === 0) {
+  console.log('Aucune commune à publier.');
+  process.exit(0);
+}
+
+// En ajout : on repart de la publication existante.
+async function published(name) {
+  const res = await fetch(`${RELEASE}/${name}`);
+  if (!res.ok) throw new Error(`${name} introuvable dans la publication (${res.status})`);
+  return res.json();
+}
+const before = MODE === 'all' ? null : await published('manifest.json');
+const indexBefore = MODE === 'all' ? null : await published('index.json');
 const only = process.env.ONLY ? new Set(process.env.ONLY.split(',')) : null;
 const manifest = { v: 1, version: VERSION, generated: new Date().toISOString(), cities: [] };
 // Index léger : l'emprise de chaque commune (mètres, Lambert-93), pour savoir quels fichiers
@@ -109,10 +126,17 @@ for (const [code, name, nbSegments, totalMm, nbBlocks] of list) {
   console.log(`${code} ${name} : ${nbSegments} rues, ${nbBlocks} îlots, ${gz.length} octets`);
 }
 
+if (before) {
+  const fresh = new Set(manifest.cities.map((c) => c.code));
+  manifest.cities.push(...before.cities.filter((c) => !fresh.has(c.code)));
+  index.cities.push(...indexBefore.cities.filter(([code]) => !fresh.has(code)));
+}
+manifest.cities.sort((a, b) => a.code.localeCompare(b.code));
+index.cities.sort((a, b) => a[0].localeCompare(b[0]));
 writeFileSync(`${OUT}/manifest.json`, JSON.stringify(manifest));
 writeFileSync(`${OUT}/index.json`, JSON.stringify(index));
 const total = manifest.cities.reduce((sum, c) => sum + c.bytes, 0);
-console.log(`\n${manifest.cities.length} communes, ${(total / 1e6).toFixed(1)} Mo au total`);
+console.log(`\n${manifest.cities.length} communes publiées, ${(total / 1e6).toFixed(1)} Mo au total`);
 if (errors.length > 0) {
   console.error(`\n${errors.length} commune(s) en erreur :\n${errors.join('\n')}`);
   process.exit(1);
