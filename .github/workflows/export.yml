@@ -30,4 +30,4 @@ jobs:
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Communes $TAG" --notes "Rues et îlots par commune, version $TAG."
           ls dist/*.json.gz | xargs -n 50 gh release upload "$TAG" --clobber
-          gh release upload "$TAG" dist/manifest.json --clobber
+          gh release upload "$TAG" dist/manifest.json dist/index.json --clobber
