@@ -1,11 +1,16 @@
 name: Export des communes
 
 on:
+  schedule:
+    - cron: '7,37 * * * *'
   workflow_dispatch:
     inputs:
       version:
         description: Version du jeu de données
         default: v1
+      mode:
+        description: pending = nouvelles communes seulement, all = tout refaire
+        default: pending
 
 permissions:
   contents: write
@@ -21,13 +26,15 @@ jobs:
           node-version: 22
       - name: Exporter et vérifier
         env:
-          DATASET_VERSION: ${{ inputs.version }}
+          DATASET_VERSION: ${{ inputs.version || 'v1' }}
+          MODE: ${{ inputs.mode || 'pending' }}
         run: node scripts/export.mjs
       - name: Publier
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.version }}
+          TAG: ${{ inputs.version || 'v1' }}
         run: |
+          if [ ! -f dist/manifest.json ]; then echo "Rien à publier."; exit 0; fi
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Communes $TAG" --notes "Rues et îlots par commune, version $TAG."
           ls dist/*.json.gz | xargs -n 50 gh release upload "$TAG" --clobber
           gh release upload "$TAG" dist/manifest.json dist/index.json --clobber
