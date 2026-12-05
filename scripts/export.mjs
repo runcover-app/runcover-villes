@@ -46,6 +46,9 @@ mkdirSync(OUT, { recursive: true });
 const list = await rpc('city_export_list', {});
 const only = process.env.ONLY ? new Set(process.env.ONLY.split(',')) : null;
 const manifest = { v: 1, version: VERSION, generated: new Date().toISOString(), cities: [] };
+// Index léger : l'emprise de chaque commune (mètres, Lambert-93), pour savoir quels fichiers
+// charger pour un tracé donné.
+const index = { v: 1, version: VERSION, cities: [] };
 const errors = [];
 
 for (const [code, name, nbSegments, totalMm, nbBlocks] of list) {
@@ -82,10 +85,32 @@ for (const [code, name, nbSegments, totalMm, nbBlocks] of list) {
     bytes: gz.length,
     sha256: createHash('sha256').update(gz).digest('hex'),
   });
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const s of segments) {
+    for (let i = 0; i < s[4].length; i += 2) {
+      if (s[4][i] < minX) minX = s[4][i];
+      if (s[4][i] > maxX) maxX = s[4][i];
+      if (s[4][i + 1] < minY) minY = s[4][i + 1];
+      if (s[4][i + 1] > maxY) maxY = s[4][i + 1];
+    }
+  }
+  index.cities.push([
+    code,
+    [
+      head.origin[0] + Math.floor(minX / 1000),
+      head.origin[1] + Math.floor(minY / 1000),
+      head.origin[0] + Math.ceil(maxX / 1000),
+      head.origin[1] + Math.ceil(maxY / 1000),
+    ],
+  ]);
   console.log(`${code} ${name} : ${nbSegments} rues, ${nbBlocks} îlots, ${gz.length} octets`);
 }
 
 writeFileSync(`${OUT}/manifest.json`, JSON.stringify(manifest));
+writeFileSync(`${OUT}/index.json`, JSON.stringify(index));
 const total = manifest.cities.reduce((sum, c) => sum + c.bytes, 0);
 console.log(`\n${manifest.cities.length} communes, ${(total / 1e6).toFixed(1)} Mo au total`);
 if (errors.length > 0) {
