@@ -65,11 +65,26 @@ for (const [code, name, nbSegments] of list) {
   console.log(`${code} ${name} : ${stats.segments} rues, ${(stats.total_mm / 1e6).toFixed(1)} km + bonus ${(stats.bonus_mm / 1e6).toFixed(1)} km, ${gz.length} octets`);
 }
 
+// Les villes déjà publiées et non refaites cette fois restent dans la publication.
+const RELEASE = `https://github.com/${process.env.GITHUB_REPOSITORY ?? 'runcover-app/runcover-villes'}/releases/download/${VERSION}`;
+async function published(name) {
+  const res = await fetch(`${RELEASE}/${name}`);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`${name} illisible dans la publication (${res.status})`);
+  return res.json();
+}
+const before = await published('manifest.json');
+const indexBefore = await published('index.json');
+if (before && indexBefore) {
+  const fresh = new Set(manifest.cities.map((c) => c.code));
+  manifest.cities.push(...before.cities.filter((c) => !fresh.has(c.code)));
+  index.cities.push(...indexBefore.cities.filter(([code]) => !fresh.has(code)));
+}
 manifest.cities.sort((a, b) => a.code.localeCompare(b.code));
 index.cities.sort((a, b) => a[0].localeCompare(b[0]));
 writeFileSync(`${OUT}/manifest.json`, JSON.stringify(manifest));
 writeFileSync(`${OUT}/index.json`, JSON.stringify(index));
-console.log(`\n${manifest.cities.length} villes, ${(manifest.cities.reduce((s, c) => s + c.bytes, 0) / 1e6).toFixed(1)} Mo`);
+console.log(`\n${manifest.cities.length} villes publiées, ${(manifest.cities.reduce((s, c) => s + c.bytes, 0) / 1e6).toFixed(1)} Mo`);
 if (errors.length > 0) {
   console.error(`\n${errors.length} ville(s) en erreur :\n${errors.join('\n')}`);
   process.exit(1);
