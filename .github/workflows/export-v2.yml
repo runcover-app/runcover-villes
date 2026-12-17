@@ -1,0 +1,32 @@
+name: Export v2 (nouveau moteur)
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Codes de villes séparés par des virgules (vide = toutes)
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Exporter et vérifier
+        env:
+          ONLY: ${{ inputs.only }}
+        run: node scripts/export2.mjs
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view v2 >/dev/null 2>&1 || gh release create v2 --title "Communes v2" --notes "Rues par ville, format 2 (nouveau moteur). En préparation : l'app utilise encore la v1."
+          ls dist/*.json.gz | xargs -n 50 gh release upload v2 --clobber
+          gh release upload v2 dist/manifest.json dist/index.json --clobber
