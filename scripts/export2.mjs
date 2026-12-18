@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { buildCity } from './city2.mjs';
+import { addBlocks } from './blocks2.mjs';
 
 const URL_BASE = process.env.SUPABASE_URL ?? 'https://wwbjvoniqckdnsmzgimd.supabase.co';
 const KEY = process.env.SUPABASE_PUBLISHABLE_KEY ?? 'sb_publishable_s9aQTA2YJzVxedVTWZtfnA_HRxrVTu8';
@@ -58,6 +59,7 @@ for (const [code, name, nbSegments] of list) {
     continue;
   }
   const { file, stats, bbox } = buildCity(head, rows);
+  stats.blocks = addBlocks(file, await rpc('city2_boundary', { p_code: code }));
   const gz = gzipSync(Buffer.from(JSON.stringify(file)), { level: 9 });
   writeFileSync(`${OUT}/${code}.json.gz`, gz);
   manifest.cities.push({ code, name, ...stats, bytes: gz.length, sha256: createHash('sha256').update(gz).digest('hex') });
