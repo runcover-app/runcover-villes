@@ -3,6 +3,9 @@ name: Export v2 (nouveau moteur)
 on:
   workflow_dispatch:
     inputs:
+      task:
+        description: export = villes prêtes sur le serveur ; blocks = ajouter les îlots aux villes publiées qui n'en ont pas
+        default: export
       only:
         description: Codes de villes séparés par des virgules (vide = toutes)
         default: ''
@@ -13,20 +16,24 @@ permissions:
 jobs:
   export:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Dépendance (îlots)
+        run: cd scripts && npm install --no-save jsts@2.12.1
       - name: Exporter et vérifier
         env:
           ONLY: ${{ inputs.only }}
-        run: node scripts/export2.mjs
+        run: |
+          if [ "${{ inputs.task }}" = "blocks" ]; then node scripts/blocks2-run.mjs; else node scripts/export2.mjs; fi
       - name: Publier
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view v2 >/dev/null 2>&1 || gh release create v2 --title "Communes v2" --notes "Rues par ville, format 2 (nouveau moteur). En préparation : l'app utilise encore la v1."
+          gh release view v2 >/dev/null 2>&1 || gh release create v2 --title "Communes v2" --notes "Rues et îlots par ville, format 2 (nouveau moteur). En préparation : l'app utilise encore la v1."
           ls dist/*.json.gz | xargs -n 50 gh release upload v2 --clobber
-          gh release upload v2 dist/manifest.json dist/index.json --clobber
+          gh release upload v2 dist/manifest.json --clobber
+          if [ -f dist/index.json ]; then gh release upload v2 dist/index.json --clobber; fi
