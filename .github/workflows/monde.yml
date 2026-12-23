@@ -1,0 +1,98 @@
+name: Copie mondiale des rues
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/monde.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: monde
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  PUBLICATION: monde-1
+
+jobs:
+  paris:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      lots: ${{ steps.plan.outputs.lots }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install duckdb shapely numpy
+      - name: Contrôle sur Paris et Charenton
+        run: python monde/fabriquer.py paris
+      - id: plan
+        run: |
+          gh release view "$PUBLICATION" >/dev/null 2>&1 || gh release create "$PUBLICATION" --prerelease --latest=false --title "Copie mondiale des rues (en préparation)" --notes "Rues et chemins du monde entier rangés par carrés, pour Runcover. Données © les contributeurs d'OpenStreetMap, licence ODbL 1.0, lues chez OpenStreetMap US (Layercake)."
+          python monde/fabriquer.py plan
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: bilan-paris, path: bilan }
+      - name: Montrer le contrôle
+        if: always()
+        run: |
+          mkdir -p /tmp/r && cp -r bilan/* /tmp/r/ 2>/dev/null; cd /tmp/r
+          git init -q -b monde-resultats && git config user.name "Runcover" && git config user.email "supportruncover@gmail.com"
+          git add -A && git commit -qm "Contrôle de Paris" --allow-empty
+          git push -f "https://x-access-token:$GH_TOKEN@github.com/$GH_REPO" monde-resultats
+
+  contours:
+    needs: paris
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install duckdb shapely numpy
+      - run: python monde/fabriquer.py contours
+      - uses: actions/upload-artifact@v4
+        with: { name: bilan-contours, path: bilan }
+
+  lot:
+    needs: paris
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        lot: ${{ fromJSON(needs.paris.outputs.lots) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install duckdb shapely numpy
+      - run: python monde/fabriquer.py lot "${{ matrix.lot }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bilan-lot-${{ strategy.job-index }}
+          path: bilan
+
+  fin:
+    needs: [paris, contours, lot]
+    if: always() && needs.paris.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install duckdb shapely numpy
+      - uses: actions/download-artifact@v4
+        with: { path: bilan }
+      - run: python monde/fabriquer.py fin
+      - run: |
+          gh release upload "$PUBLICATION" bilan-monde.json --clobber
+          mkdir -p /tmp/r && cp bilan-monde.json /tmp/r/ && cp bilan/bilan-paris/paris.json /tmp/r/; cd /tmp/r
+          git init -q -b monde-resultats && git config user.name "Runcover" && git config user.email "supportruncover@gmail.com"
+          git add -A && git commit -qm "Bilan de la copie mondiale"
+          git push -f "https://x-access-token:$GH_TOKEN@github.com/$GH_REPO" monde-resultats
