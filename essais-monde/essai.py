@@ -3,7 +3,7 @@ et mesure, sans rien changer aux villes en service :
   1. les territoires administratifs autour de 900 villes de tous les pays ;
   2. les rues de quelques villes, comparées aux fichiers déjà publiés ;
   3. la taille d'une copie mondiale des seules rues et chemins utiles."""
-import gzip, json, math, os, sys, time, traceback, urllib.request
+import gzip, json, math, os, shutil, sys, time, traceback, urllib.request
 import duckdb, shapely
 from shapely import wkb
 from shapely.affinity import scale as stretch
@@ -22,7 +22,10 @@ def save(name, data):
 
 def fetch(name):
     t = time.time()
-    urllib.request.urlretrieve(urllib.request.Request(SRC + name, headers={'User-Agent': 'runcover-villes (essai)'}).full_url, name)
+    # La demande se présente : nom du projet et adresse de contact.
+    ask = urllib.request.Request(SRC + name, headers={'User-Agent': 'runcover-villes/1.0 (+https://github.com/runcover-app/runcover-villes; supportruncover@gmail.com)'})
+    with urllib.request.urlopen(ask) as res, open(name, 'wb') as f:
+        shutil.copyfileobj(res, f, 1 << 20)
     log[name] = {'octets': os.path.getsize(name), 'secondes': round(time.time() - t, 1)}
 
 def km(lat):
@@ -148,6 +151,6 @@ def taille():
     total = db.execute(f"SELECT count(*) FROM '{SRC}highways.parquet'").fetchone()[0]
     save('taille.json', {'colonnes': cols, 'utiles': kinds, 'total': total})
 
-for fn in (territoires, lieux, rues, taille):
+for fn in (territoires, lieux, rues):
     step(fn)
 print(json.dumps(log, indent=1)[:4000])
