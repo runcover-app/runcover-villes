@@ -1,0 +1,34 @@
+name: Essai monde entier (ne touche pas aux villes en service)
+
+on:
+  push:
+    branches: [main]
+    paths: ['essais-monde/**', '.github/workflows/essai-monde.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: essai-monde
+
+jobs:
+  essai:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install duckdb shapely
+      - run: python essais-monde/essai.py /tmp/resultats
+      - name: Ranger les résultats dans la branche « essais-resultats »
+        if: always()
+        run: |
+          cd /tmp/resultats
+          git init -q -b essais-resultats
+          git config user.name "Essai Runcover"
+          git config user.email "supportruncover@gmail.com"
+          git add -A
+          git commit -qm "Résultats de l'essai monde entier"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" essais-resultats
