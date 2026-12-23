@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       task:
-        description: export = villes prêtes sur le serveur ; blocks = ajouter les îlots aux villes publiées qui n'en ont pas
+        description: export = villes prêtes sur le serveur ; blocks = ajouter les îlots aux villes publiées qui n'en ont pas ; carres = refaire les carrés des villes publiées
         default: export
       only:
         description: Codes de villes séparés par des virgules (vide = toutes)
@@ -28,12 +28,22 @@ jobs:
         env:
           ONLY: ${{ inputs.only }}
         run: |
-          if [ "${{ inputs.task }}" = "blocks" ]; then node scripts/blocks2-run.mjs; else node scripts/export2.mjs; fi
+          case "${{ inputs.task }}" in
+            blocks) node scripts/blocks2-run.mjs ;;
+            carres) node scripts/carres-run.mjs ;;
+            *) node scripts/export2.mjs ;;
+          esac
       - name: Publier
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view v2 >/dev/null 2>&1 || gh release create v2 --title "Communes v2" --notes "Rues et îlots par ville, format 2 (nouveau moteur). En préparation : l'app utilise encore la v1."
+          # Les carrés d'abord, dans leur propre publication (1 000 fichiers au plus par publication).
+          if ls dist-carres/*.carres >/dev/null 2>&1; then
+            gh release view v2-carres >/dev/null 2>&1 || gh release create v2-carres --latest=false --title "Carrés v2" --notes "Rues de chaque ville par carrés de 1 km."
+            ls dist-carres/*.carres | xargs -n 50 gh release upload v2-carres --clobber
+          fi
+          if [ "${{ inputs.task }}" = "carres" ]; then exit 0; fi
           ls dist/*.json.gz | xargs -n 50 gh release upload v2 --clobber
           gh release upload v2 dist/manifest.json --clobber
           if [ -f dist/index.json ]; then gh release upload v2 dist/index.json --clobber; fi
