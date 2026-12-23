@@ -1,0 +1,77 @@
+{
+ "carres": 16382,
+ "octets": 36114087,
+ "morceaux": 194272,
+ "stats": [
+  1535223.0,
+  190450194.23701882,
+  10456182.36368218
+ ],
+ "75056": {
+  "normal_km": [
+   2470.1,
+   2474.5
+  ],
+  "bonus_km": [
+   223.6,
+   223.8
+  ],
+  "ecart": 0.18,
+  "noms": [
+   6002,
+   6007
+  ],
+  "noms_perdus": [
+   "Allée Claude Cahun - Marcel Moore",
+   "Allée Jacques Derrida",
+   "Allée des Frères Lumière",
+   "Promenade Simone Iff",
+   "Rue Barbès",
+   "Rue Louis Lejeune",
+   "Rue de Freiberg",
+   "Rue des Réservoirs",
+   "Villa des Vignes"
+  ],
+  "noms_nouveaux": [
+   "Allée de la Terrasse",
+   "Avenue de la Source",
+   "Avenue du Maréchal de Lattre de Tassigny",
+   "Avenue du Petit Parc",
+   "Avenue du Président Roosevelt",
+   "Boulevard Maillot",
+   "Passage Jean Viacroze",
+   "Petit-Pont",
+   "Place Camille Claudel",
+   "Rue de la Ferme",
+   "Rue des Ormes",
+   "Rue du Docteur Decorse",
+   "Saint-Marcel Jeanne d'Arc",
+   "Villa Étex"
+  ],
+  "morceaux": [
+   67230,
+   67230
+  ]
+ },
+ "94018": {
+  "normal_km": [
+   38.4,
+   38.9
+  ],
+  "bonus_km": [
+   1.9,
+   1.9
+  ],
+  "ecart": 1.34,
+  "noms": [
+   108,
+   108
+  ],
+  "noms_perdus": [],
+  "noms_nouveaux": [],
+  "morceaux": [
+   1053,
+   1058
+  ]
+ }
+}
