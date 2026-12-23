@@ -5,11 +5,13 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { buildCity } from './city2.mjs';
 import { addBlocks } from './blocks2.mjs';
+import { buildTiles } from './carres.mjs';
 
 const URL_BASE = process.env.SUPABASE_URL ?? 'https://wwbjvoniqckdnsmzgimd.supabase.co';
 const KEY = process.env.SUPABASE_PUBLISHABLE_KEY ?? 'sb_publishable_s9aQTA2YJzVxedVTWZtfnA_HRxrVTu8';
 const VERSION = 'v2';
 const OUT = 'dist';
+const OUT_TILES = 'dist-carres';
 const PAGE = 2000;
 
 async function rpc(name, body) {
@@ -33,6 +35,7 @@ async function rpc(name, body) {
 }
 
 mkdirSync(OUT, { recursive: true });
+mkdirSync(OUT_TILES, { recursive: true });
 const only = process.env.ONLY ? new Set(process.env.ONLY.split(',')) : null;
 const list = await rpc('city2_export_list', {});
 const manifest = { v: 2, version: VERSION, generated: new Date().toISOString(), cities: [] };
@@ -62,6 +65,7 @@ for (const [code, name, nbSegments] of list) {
   stats.blocks = addBlocks(file, await rpc('city2_boundary', { p_code: code }));
   const gz = gzipSync(Buffer.from(JSON.stringify(file)), { level: 9 });
   writeFileSync(`${OUT}/${code}.json.gz`, gz);
+  writeFileSync(`${OUT_TILES}/${code}.carres`, buildTiles(file));
   manifest.cities.push({ code, name, ...stats, bytes: gz.length, sha256: createHash('sha256').update(gz).digest('hex') });
   index.cities.push([code, bbox]);
   console.log(`${code} ${name} : ${stats.segments} rues, ${(stats.total_mm / 1e6).toFixed(1)} km + bonus ${(stats.bonus_mm / 1e6).toFixed(1)} km, ${gz.length} octets`);
