@@ -9,8 +9,8 @@ db = duckdb.connect()
 for e in ('spatial', 'httpfs'): db.execute(f'INSTALL {e}; LOAD {e};')
 db.execute('SET http_retries = 8')
 get = lambda u: urllib.request.urlopen(urllib.request.Request(u, headers={'User-Agent': UA})).read()
-SIDE = """(coalesce(sidewalk, '') IN ('both', 'left', 'right', 'yes', 'separate') OR coalesce("sidewalk:left", '') IN ('yes', 'separate')
-  OR coalesce("sidewalk:right", '') IN ('yes', 'separate') OR coalesce("sidewalk:both", '') IN ('yes', 'separate'))"""
+COLS = [r[0] for r in db.execute(f"DESCRIBE SELECT * FROM '{SRC}highways.parquet'").fetchall()]
+SIDE = '(' + ' OR '.join(f"""coalesce("{c}", '') IN ('both', 'left', 'right', 'yes', 'separate')""" for c in COLS if c.startswith('sidewalk')) + ')'
 Q = f"""SELECT CASE WHEN highway LIKE 'trunk%' THEN 'nationale' ELSE 'pieton' END, {SIDE}, coalesce(foot, ''), coalesce(sidewalk, ''), coalesce(maxspeed, ''),
     coalesce(layer, ''), coalesce(covered, ''), name, id, ST_AsWKB(geometry)
   FROM '{SRC}highways.parquet' WHERE type = 'way' AND geometry IS NOT NULL AND bbox.xmin <= ? AND bbox.xmax >= ? AND bbox.ymin <= ? AND bbox.ymax >= ?
@@ -37,7 +37,7 @@ def mesure(shape):
             r['souterrain'] += n if layer.startswith('-') else 0
             r['couvert'] += n if cov == 'yes' else 0
     return {**{a: round(b, 2) for a, b in r.items()}, 'noms': [[a, round(b, 2)] for a, b in noms.most_common(12)]}
-log = {}
+log = {'colonnes': COLS}
 def main():
     cities = json.loads(get('https://github.com/runcover-app/runcover-villes/releases/download/v2/manifest.json'))['cities']
     out = []
