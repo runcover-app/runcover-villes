@@ -1,0 +1,42 @@
+name: Commerces, places et longueurs du monde
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/lieux-monde.yml', 'monde/lieux.py']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: lieux-monde
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  PUBLICATION: monde-1
+  LIEUX: lieux-1
+
+jobs:
+  lieux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install duckdb shapely numpy
+      - run: gh release view "$LIEUX" >/dev/null 2>&1 || gh release create "$LIEUX" --prerelease --latest=false --title "Commerces et places du monde" --notes "Commerces nommés et places piétonnes, par région, pour Runcover. Données © les contributeurs d'OpenStreetMap, licence ODbL 1.0, lues chez OpenStreetMap US (Layercake)."
+      - run: cd monde && python -u lieux.py pays && gh release upload "$PUBLICATION" pays.parquet --clobber
+      - run: cd monde && python -u lieux.py lieux
+      - run: cd monde && ls -l lieux | awk '{s+=$5} END {print s, NR}'; for i in 1 2 3; do ls lieux/*.rcp | xargs -n 60 gh release upload "$LIEUX" --clobber && break; sleep 30; done
+
+  longueurs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install duckdb shapely numpy
+      - run: mkdir -p /tmp/r && cd monde && python -u lieux.py longueurs && gh release upload "$PUBLICATION" longueurs.bin --clobber
