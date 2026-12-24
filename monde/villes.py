@@ -9,6 +9,7 @@ Pays déjà réglés (pays.json) : leurs niveaux administratifs. Partout ailleur
   3. là où aucune limite n'existe, un cercle autour du centre habité, selon sa population."""
 import collections, gzip, json, math, os, re, struct, subprocess, sys, time, unicodedata
 import duckdb, numpy as np, shapely
+from babel import Locale
 from shapely.affinity import scale as stretch
 
 TAG = os.environ.get('PUBLICATION', 'monde-1')
@@ -47,6 +48,29 @@ def packed(g):
             out.append(rings)
     return out
 
+def longueur(areas, table):
+    """Kilomètres de rues dans chaque territoire : somme des carrés z14 dont le centre est dedans."""
+    key, cum, out = table[:, 0].astype(np.int64), np.concatenate([[0], np.cumsum(table[:, 1], dtype=np.float64)]), {}
+    for x, g in areas.items():
+        X, Y, ends = [], [], []
+        for ring in shapely.get_rings(shapely.get_parts(g)):
+            c = shapely.get_coordinates(ring)
+            X.append((c[:, 0] + 180) / 360 * 16384)
+            Y.append((1 - np.arcsinh(np.tan(np.radians(np.clip(c[:, 1], -85.05, 85.05)))) / np.pi) / 2 * 16384)
+        if not X:
+            out[x] = 0; continue
+        x1, y1 = np.concatenate([v[:-1] for v in X]), np.concatenate([v[:-1] for v in Y])
+        x2, y2 = np.concatenate([v[1:] for v in X]), np.concatenate([v[1:] for v in Y])
+        lo, hi = np.ceil(np.minimum(y1, y2) - .5).astype(np.int64), np.ceil(np.maximum(y1, y2) - .5).astype(np.int64)
+        k = np.repeat(np.arange(len(lo)), hi - lo)          # une ligne de carrés par côté traversé
+        row = lo[k] + np.arange(len(k)) - np.repeat(np.cumsum(hi - lo) - (hi - lo), hi - lo)
+        cross = x1[k] + (row + .5 - y1[k]) * (x2[k] - x1[k]) / (y2[k] - y1[k])
+        o = np.lexsort((cross, row))
+        row, col = row[o], np.clip(np.ceil(cross[o] - .5), 0, 16384).astype(np.int64)
+        at = np.searchsorted(key, row * 16384 + col)
+        out[x] = float((cum[at[1::2]] - cum[at[0::2]]).sum() / 1000)
+    return out
+
 def main(source):
     conf = json.load(open(f'{HERE}/pays.json'))
     known, forced = conf['pays'], set(conf['villes_designees'])
@@ -69,17 +93,39 @@ def main(source):
     rep = shapely.point_on_surface(geo)
     km2 = shapely.area(geo) * 111.32 * 110.57 * np.cos(np.radians(shapely.get_y(rep)))
     say('contours', n)
-    land = np.array([i for i in range(n) if lv[i] == 2 and iso[i]])
-    lt = shapely.STRtree(geo[land])
+    # Pays sans contour de pays à la source (frontières discutées : Chine, Inde, Palestine…) : ses
+    # provinces, reconnues à leur code officiel, en tiennent lieu là où aucun autre pays n'est tracé.
+    seen, codes = {iso[i] for i in range(n) if lv[i] == 2 and iso[i]}, collections.defaultdict(lambda: collections.defaultdict(set))
+    for i, l, c in db.execute(f"SELECT id, niveau, iso FROM '{source}/pays.parquet' WHERE iso IS NOT NULL").fetchall():
+        if re.fullmatch('[A-Z]{2}', c) and c not in seen:
+            codes[c][l].add(i)
+    where_id = {(ids[i], int(lv[i])): i for i in range(n)}
+    own = np.array([i for i in range(n) if lv[i] == 2 and iso[i]])
+    more = []
+    for c, d in codes.items():
+        for l in sorted(d):   # le premier niveau dont les contours existent
+            mine = [where_id[i, l] for i in d[l] if (i, l) in where_id]
+            if mine:
+                for x in mine:
+                    iso[x] = c
+                more += mine
+                break
+    for c, l in conf['provinces_sans_code'].items():   # trous de la source : provinces sans code officiel
+        for x in (i for i in range(n) if ids[i] in l):
+            iso[x] = c; more.append(x)
+    say('pays sans contour', sorted({iso[x] for x in more}))
     def countries(pts):
         out = np.full(len(pts), -1)
-        a, b = lt.query(pts, predicate='intersects')
-        for i, j in sorted(zip(a, b), key=lambda e: -km2[land[e[1]]]):
-            out[i] = land[j]
+        for land in (np.array(more, dtype=int), own):
+            if len(land):
+                a, b = shapely.STRtree(geo[land]).query(pts, predicate='intersects')
+                for i, j in sorted(zip(a, b), key=lambda e: -km2[land[e[1]]]):
+                    out[i] = land[j]
         return out
     home = countries(rep)
     country = np.array([iso[h] if h >= 0 else '' for h in home], dtype=object)
-    country_name = {iso[i]: known.get(iso[i], {}).get('nom') or names[i][1] or names[i][2] or names[i][0] for i in land}
+    french = Locale('fr').territories
+    country_name = {iso[i]: known.get(iso[i], {}).get('nom') or french.get(iso[i]) or names[i][1] or names[i][0] for i in [*more, *own]}
     say('pays')
 
     use = np.array([i for i in range(n) if lv[i] >= 3 and km2[i] <= 60000])
@@ -215,8 +261,7 @@ def main(source):
     cover = shapely.STRtree(geo[have])
     out_of = np.ones(len(nodes), bool)
     out_of[np.unique(cover.query(npts, predicate='intersects')[0])] = False
-    fr = np.array([h >= 0 and iso[h] == 'FR' for h in where])
-    free = sorted(np.nonzero(out_of & ~fr & (where >= 0))[0], key=lambda i: -people(nodes[i]))
+    free = sorted(np.nonzero(out_of & (where >= 0))[0], key=lambda i: -people(nodes[i]))
     circles, grid = [], collections.defaultdict(list)
     turn = np.linspace(0, 2 * np.pi, 49)[:-1]
     for i in free:
@@ -313,7 +358,7 @@ def main(source):
         for bx in range(a[0], b[0] + 1):
             for by_ in range(a[1], b[1] + 1):
                 refs[bx >> 4, by_ >> 4][bx, by_].append(ref)
-    done, kinds = 0, collections.Counter()
+    done, kinds, above_of = 0, collections.Counter(), collections.defaultdict(lambda: ({}, {}))
     for k, x in enumerate(have):
         c = country[x]
         if not c:
@@ -325,6 +370,7 @@ def main(source):
         rec = {'code': f'{c}{ids[x]}', 'iso': c, 'pays': country_name.get(c, c), 'nom': called[x][1] if x in called else label(x), 'niveau': int(lv[x]), 'osm': int(ids[x]), 'km2': round(float(km2[x]), 1), 'regle': taken[x],
                'dept': [f'{c}-{ids[d]}', label(d)], 'region': label(r), 'contour': g,
                'morceaux': [[int(ids[p]), int(lv[p]), label(p), shape(ids[p])] for p in parts.get(x, ())]}
+        above_of[c][0][rec['dept'][0]] = d; above_of[c][1].setdefault(rec['region'], set()).add(r)
         write(rec, geo[x].buffer(.0006).bounds, rep[x], float(km2[x])); done += 1; kinds[taken[x]] += 1
     for k, (i, g) in enumerate(circles):
         r = nodes[i]
@@ -336,6 +382,8 @@ def main(source):
         rec = {'code': code, 'iso': c, 'pays': country_name.get(c, c), 'nom': nom, 'niveau': 0, 'osm': None, 'km2': round(area, 1), 'regle': 'cercle',
                'dept': [f'{c}-{ids[d]}', label(d)] if d is not None else [f'{c}-0', country_name.get(c, c)], 'region': label(up) if up is not None else country_name.get(c, c),
                'contour': packed(g), 'morceaux': []}
+        if d is not None: above_of[c][0][rec['dept'][0]] = d
+        if up is not None: above_of[c][1].setdefault(rec['region'], set()).add(up)
         write(rec, g.bounds, shapely.Point(r[6], r[7]), area); kinds['cercle'] += 1
     for f in out.values(): f.close()
     say('fiches', dict(kinds))
@@ -354,6 +402,22 @@ def main(source):
             o.write(body)
         if size: os.remove(f'villes/{x5}-{y5}.tmp')
     say('fichiers', len(set(refs) | set(out)))
+
+    # Kilomètres de rues de chaque pays, région et département (« totaux.rct »).
+    table = np.frombuffer(gzip.decompress(open(f'{source}/longueurs.bin', 'rb').read()), dtype='<u4').reshape(-1, 2)
+    wanted = {int(x) for d, r in above_of.values() for x in [*d.values(), *(v for l in r.values() for v in l)]} | {int(x) for x in [*more, *own]}
+    km = longueur({x: geo[x] for x in wanted}, table)
+    index, body = {}, b''
+    for c, (d, r) in sorted(above_of.items()):
+        whole = [km[int(x)] for x in own if iso[x] == c]
+        rec = {'pays': country_name.get(c, c), 'km': round(max(whole) if whole else sum(km[int(x)] for x in more if iso[x] == c)),
+               'regions': [[label(max(l, key=lambda x: km[int(x)])), names[max(l, key=lambda x: km[int(x)])][0], round(max(km[int(x)] for x in l))] for l in r.values()],
+               'depts': [[k, label(x), names[x][0], round(km[int(x)])] for k, x in d.items()]}
+        z = gzip.compress(json.dumps(rec, ensure_ascii=False, separators=(',', ':')).encode(), 9)
+        index[c] = [len(body), len(z)]; body += z
+    head = gzip.compress(json.dumps({'v': 1, 'blocs': [], 'pays': index}, separators=(',', ':')).encode(), 9)
+    open('villes/totaux.rct', 'wb').write(b'RCT1' + struct.pack('<I', len(head)) + head + body)
+    say('totaux', [len(index), round(table[:, 1].sum(dtype=np.float64) / 1000)])
 
     # Contrôle : la ville trouvée pour chacun des 924 points d'essai.
     pts = json.load(open(f'{HERE}/points.json'))
