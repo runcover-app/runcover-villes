@@ -300,11 +300,11 @@ def main(source):
         above[i].append(anc[j])
     label = lambda x: names[x][1] or names[x][2] or names[x][0] or ''
     def parents(k, c, own):
-        up = sorted((x for x in above[k] if x != own and names[x][0] and (own is None or (lv[x] <= lv[own] and km2[x] > km2[own]))), key=lambda x: (lv[x], -km2[x]))
+        up = sorted((x for x in above[k] if x != own and names[x][0] and (own is None or (lv[x] <= lv[own] and km2[x] > .999 * km2[own]))), key=lambda x: (lv[x], -km2[x]))
         if c in known:
             all_ = up + ([own] if own is not None else [])
             d = [x for x in all_ if lv[x] in known[c]['dept']] or [x for x in all_ if lv[x] in known[c]['region']]
-            d = d[-1] if d else own
+            d = next((x for x in all_ if ids[x] in conf['departements_designes']), d[-1] if d else own)
             r = [x for x in all_ if d is not None and lv[x] in known[c]['region'] and lv[x] <= lv[d]]
             r = r[-1] if r else d
         else:
