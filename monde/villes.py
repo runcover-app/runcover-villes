@@ -1,0 +1,369 @@
+"""Fabrique le fichier mondial des villes de Runcover : contour, département, région, pays et découpages
+officiels de chaque ville, lus dans notre copie des contours OpenStreetMap (publication monde-1).
+
+Pays déjà réglés (pays.json) : leurs niveaux administratifs. Partout ailleurs, une seule règle :
+  1. une ville est un territoire qui porte le nom (ou l'identifiant Wikidata) d'une ville réelle située dedans ;
+     un pays entier qui est lui-même une ville (même identifiant) est une ville ;
+  2. le niveau le plus fréquent parmi ces villes est le niveau communal du pays : il couvre le reste ;
+     un morceau de moins de 8 km² laisse la place au territoire au-dessus ;
+  3. là où aucune limite n'existe, un cercle autour du centre habité, selon sa population."""
+import collections, gzip, json, math, os, re, struct, subprocess, sys, time, unicodedata
+import duckdb, numpy as np, shapely
+from shapely.affinity import scale as stretch
+
+TAG = os.environ.get('PUBLICATION', 'monde-1')
+HERE = os.path.dirname(os.path.abspath(__file__))
+MIN, NAMED, MAX, FILL = 8, 600, 12000, 3000   # km² : morceau trop petit, ville usuelle, ville au plus, repli au plus
+log, t0 = {}, time.time()
+
+def say(k, v=None):
+    log[k] = [round(time.time() - t0), v]
+    print(k, *log[k], flush=True)
+
+def norm(s):
+    s = unicodedata.normalize('NFKD', s or '').lower()
+    return re.sub(r'[\W_]+', ' ', ''.join(c for c in s if not unicodedata.combining(c))).strip()
+
+def tile(lon, lat, z):
+    n = 1 << z
+    r = math.radians(max(-85, min(85, lat)))
+    return max(0, min(n - 1, int((lon + 180) / 360 * n))), max(0, min(n - 1, int((1 - math.asinh(math.tan(r)) / math.pi) / 2 * n)))
+
+def packed(g):
+    """Polygones en entiers (millionièmes de degré), chaque point en écart avec le précédent."""
+    out = []
+    for p in (g.geoms if g.geom_type in ('MultiPolygon', 'GeometryCollection') else [g]):
+        if p.geom_type != 'Polygon' or p.is_empty:
+            continue
+        rings = []
+        for ring in (p.exterior, *p.interiors):
+            c = np.rint(np.asarray(ring.coords)[:, :2] * 1e6).astype(np.int64)
+            keep = np.concatenate([[True], np.any(np.diff(c, axis=0) != 0, axis=1)])
+            c = c[keep]
+            if len(c) < 4:
+                continue
+            rings.append(np.concatenate([c[:1], np.diff(c, axis=0)]).ravel().tolist())
+        if rings:
+            out.append(rings)
+    return out
+
+def main(source):
+    conf = json.load(open(f'{HERE}/pays.json'))
+    known, forced = conf['pays'], set(conf['villes_designees'])
+    db = duckdb.connect()
+    db.execute('INSTALL spatial; LOAD spatial;')
+    ids, lv, names, wd, iso, geo = [], [], [], [], [], []
+    files = [f'{source}/contours-2-7.parquet', f'{source}/contours-8.parquet', f'{source}/contours-9-11.parquet']
+    for f in files:
+        cur = db.execute(f"""SELECT id, admin_level, name[1], names['fr'][1], names['en'][1], wikidata, iso,
+          ST_AsWKB(ST_SimplifyPreserveTopology(geometry, 0.0004)) FROM '{f}' WHERE admin_level <= 10""")
+        while rows := cur.fetchmany(20000):
+            g = shapely.from_wkb([bytes(r[7]) for r in rows])
+            for r, x in zip(rows, g):
+                if x is None or x.is_empty:
+                    continue
+                ids.append(r[0]); lv.append(r[1]); names.append((r[2], r[3], r[4])); wd.append(r[5]); iso.append(r[6]); geo.append(x)
+    geo, lv, n = np.array(geo, dtype=object), np.array(lv), len(ids)
+    bad = ~shapely.is_valid(geo)
+    geo[bad] = shapely.make_valid(geo[bad])
+    rep = shapely.point_on_surface(geo)
+    km2 = shapely.area(geo) * 111.32 * 110.57 * np.cos(np.radians(shapely.get_y(rep)))
+    say('contours', n)
+    land = np.array([i for i in range(n) if lv[i] == 2 and iso[i]])
+    lt = shapely.STRtree(geo[land])
+    def countries(pts):
+        out = np.full(len(pts), -1)
+        a, b = lt.query(pts, predicate='intersects')
+        for i, j in sorted(zip(a, b), key=lambda e: -km2[land[e[1]]]):
+            out[i] = land[j]
+        return out
+    home = countries(rep)
+    country = np.array([iso[h] if h >= 0 else '' for h in home], dtype=object)
+    country_name = {iso[i]: known.get(iso[i], {}).get('nom') or names[i][1] or names[i][2] or names[i][0] for i in land}
+    say('pays')
+
+    use = np.array([i for i in range(n) if lv[i] >= 3 and km2[i] <= 60000])
+    tree = shapely.STRtree(geo[use])
+    nodes = db.execute(f"""SELECT place, name, names['fr'], names['en'], wikidata, coalesce(population, 0)::BIGINT, ST_X(geometry), ST_Y(geometry), id
+      FROM '{source}/lieux.parquet' WHERE type = 'node' AND place IN ('city', 'town', 'municipality', 'village') AND name IS NOT NULL AND geometry IS NOT NULL""").fetchall()
+    npts = shapely.points([(r[6], r[7]) for r in nodes])
+    where = countries(npts)
+    big = np.array([i for i, r in enumerate(nodes) if r[0] != 'village' and (where[i] < 0 or iso[where[i]] not in known)])
+    inside = collections.defaultdict(list)
+    for i, j in zip(*tree.query(npts[big], predicate='intersects')):
+        inside[big[i]].append(use[j])
+    say('lieux', len(nodes))
+    nn = [set(filter(None, (norm(x) for x in t))) for t in names]
+    people = lambda r: max(r[5], {'city': 100000, 'town': 10000, 'municipality': 5000}.get(r[0], 1000)) if not r[5] else r[5]
+
+    def same(area, node, mine):
+        if (node[4] and wd[area] == node[4]) or mine & nn[area]:
+            return 2
+        return int(any(len(m) >= 3 and re.search(rf'(^| ){re.escape(m)}( |$)', x) for m in mine for x in nn[area]))
+    cands, state = {}, {}
+    for i in big:
+        node = nodes[i]
+        mine = set(filter(None, (norm(x) for x in node[1:4])))
+        c = [(x, same(x, node, mine)) for x in inside[i]]
+        c = [(x, k) for x, k in c if k]
+        if any(k == 1 for _, k in c):
+            # « Ward 115 de X » : trois voisins ou plus du même niveau portent le nom, ce sont des morceaux.
+            around = tree.query(shapely.box(node[6] - .5, node[7] - .5, node[6] + .5, node[7] + .5))
+            near = collections.Counter(int(lv[use[a]]) for a in around if same(use[a], node, mine))
+            c = [(x, k) for x, k in c if k == 2 or near[int(lv[x])] < 3]
+        c = sorted((x for x, _ in c), key=lambda x: km2[x])
+        fit, larger = [x for x in c if MIN <= km2[x] <= NAMED], [x for x in c if NAMED < km2[x] <= MAX]
+        # Du préféré au dernier recours : la plus grande forme usuelle, puis les plus petites, puis les plus grandes.
+        order = fit[::-1] + larger or c[-1:] if c and km2[c[-1]] < MIN or fit or larger else []
+        h = where[i]
+        if h >= 0 and node[4] and wd[h] == node[4] and km2[h] <= MAX:
+            order = [h] + order
+        if order:
+            cands[i] = order
+    say('candidats', len(cands))
+    at = {i: 0 for i in cands}
+    for _ in range(6):
+        pick = {}
+        for i, c in cands.items():
+            if at[i] < len(c):
+                pick[c[at[i]]] = max(pick.get(c[at[i]], 0), people(nodes[i]))
+        chosen = np.array(sorted(pick, key=lambda x: -km2[x]))
+        ct = shapely.STRtree(geo[chosen])
+        inner = collections.defaultdict(list)
+        for i, j in zip(*ct.query(rep[chosen], predicate='intersects')):
+            if i != j and km2[chosen[i]] < km2[chosen[j]]:
+                inner[j].append(i)
+        gone, province = set(), set()
+        for j in range(len(chosen)):
+            if j in gone or not inner[j]:
+                continue
+            rest = [i for i in inner[j] if i not in gone]
+            if lv[chosen[j]] == 2 or sum(pick[chosen[i]] for i in rest) <= pick[chosen[j]] / 3:
+                gone.update(rest)
+            else:
+                gone.add(j); province.add(chosen[j])
+        if not province:
+            break
+        for i, c in cands.items():   # écartée comme province : la ville essaie sa forme suivante
+            while at[i] < len(c) and c[at[i]] in province:
+                at[i] += 1
+    chosen = [x for j, x in enumerate(chosen) if j not in gone]
+    say('villes nommées', len(chosen))
+
+    by = collections.defaultdict(lambda: collections.defaultdict(list))
+    for x in range(n):
+        by[country[x]][int(lv[x])].append(x)
+    taken = {x: 'nom' for x in chosen}
+    def add(areas, how):
+        """Ajoute les territoires qui ne touchent aucune ville déjà prise (ni dedans, ni autour)."""
+        areas = np.array([x for x in areas if x not in taken])
+        if not len(areas):
+            return
+        have = np.array(list(taken)) if taken else np.array([], dtype=int)
+        skip = set()
+        if len(have):
+            skip |= set(shapely.STRtree(geo[have]).query(rep[areas], predicate='intersects')[0].tolist())
+            skip |= set(shapely.STRtree(geo[areas]).query(rep[have], predicate='intersects')[1].tolist())
+        for k, x in enumerate(areas):
+            if k not in skip:
+                taken[x] = how
+    for c, levels in by.items():
+        if c in known:
+            order = known[c]['commune']
+            hand = [x for l in levels.values() for x in l if ids[x] in forced]
+            for x in hand:
+                taken[x] = 'nom'
+        else:
+            mine = collections.Counter(int(lv[x]) for x in chosen if country[x] == c)
+            order = [l for l, _ in mine.most_common() if l > 2 and np.median(km2[levels[l]]) >= MIN][:1]
+    say('niveaux')
+    # Par vagues, tous pays ensemble, pour ne construire les index que quelques fois.
+    for k in range(4):
+        add([x for c, d in known.items() if len(d['commune']) > k for x in by[c][d['commune'][k]]], 'niveau')
+    auto, upper = {}, []
+    for c, levels in by.items():
+        if c in known or not c:
+            continue
+        mine = collections.Counter(int(lv[x]) for x in chosen if country[x] == c)
+        order = [l for l, _ in mine.most_common() if l > 2 and levels[l] and np.median(km2[levels[l]]) >= MIN]
+        auto[c] = order[0] if order else None
+        if order:
+            small = [x for x in levels[order[0]] if km2[x] < MIN and x not in taken]
+            if small:
+                over = np.array([x for l in levels if 2 < l < order[0] for x in levels[l] if MIN <= km2[x] <= FILL])
+                if len(over):
+                    best = {}
+                    for i, j in zip(*shapely.STRtree(geo[over]).query(rep[np.array(small)], predicate='intersects')):
+                        if i not in best or km2[over[j]] < km2[best[i]]:
+                            best[i] = over[j]
+                    upper += list(set(best.values()))
+    add(upper, 'au-dessus')
+    add([x for c, l in auto.items() if l for x in by[c][l] if MIN <= km2[x] <= MAX], 'niveau')
+    for l in range(8, 3, -1):
+        add([x for c, top in auto.items() if l < (top or 9) for x in by[c][l] if MIN <= km2[x] <= FILL], 'reste')
+    say('couverture', collections.Counter(taken.values()))
+
+    # Lieux habités hors de toute ville : un cercle, sans mordre sur les villes ni sur les cercles déjà posés.
+    have = np.array(list(taken))
+    cover = shapely.STRtree(geo[have])
+    out_of = np.ones(len(nodes), bool)
+    out_of[np.unique(cover.query(npts, predicate='intersects')[0])] = False
+    fr = np.array([h >= 0 and iso[h] == 'FR' for h in where])
+    free = sorted(np.nonzero(out_of & ~fr & (where >= 0))[0], key=lambda i: -people(nodes[i]))
+    circles, grid = [], collections.defaultdict(list)
+    turn = np.linspace(0, 2 * np.pi, 49)[:-1]
+    for i in free:
+        r = nodes[i]
+        x, y = r[6], r[7]
+        if abs(y) > 80 or abs(x) > 179.5:
+            continue
+        radius = max(2.5, min(20, 1.6 * math.sqrt(people(r) / 4000 / math.pi))) / 111.0
+        k = math.cos(math.radians(y))
+        cell = (int(x // .5), int(y // .5))
+        near = [circles[c] for a in range(-1, 2) for b in range(-1, 2) for c in grid.get((cell[0] + a, cell[1] + b), ())]
+        p = shapely.Point(x, y)
+        if any(shapely.contains(q[1], p) for q in near):
+            continue
+        g = shapely.Polygon(np.stack([x + radius / k * np.cos(turn), y + radius * np.sin(turn)], 1))
+        cut = [q[1] for q in near if g.intersects(q[1])] + [geo[have[j]] for j in cover.query(g, predicate='intersects')]
+        if cut:
+            g = g.difference(shapely.union_all(cut))
+            if g.geom_type != 'Polygon':
+                g = next((q for q in getattr(g, 'geoms', []) if q.geom_type == 'Polygon' and q.contains(p)), None)
+            if g is None or g.is_empty:
+                continue
+        a, b, c, d = g.bounds
+        for gx in range(int(a // .5), int(c // .5) + 1):
+            for gy in range(int(b // .5), int(d // .5) + 1):
+                grid[gx, gy].append(len(circles))
+        circles.append((i, g))
+    say('cercles', len(circles))
+
+    # Département et région de chaque ville : les territoires qui la contiennent.
+    anc = np.array([i for i in range(n) if 3 <= lv[i] <= 9])
+    at_tree = shapely.STRtree(geo[anc])
+    spots = np.concatenate([rep[have], npts[[c[0] for c in circles]]]) if circles else rep[have]
+    above = collections.defaultdict(list)
+    for i, j in zip(*at_tree.query(spots, predicate='intersects')):
+        above[i].append(anc[j])
+    label = lambda x: names[x][1] or names[x][2] or names[x][0] or ''
+    def parents(k, c, own):
+        up = sorted((x for x in above[k] if x != own and names[x][0] and (own is None or (lv[x] <= lv[own] and km2[x] > km2[own]))), key=lambda x: (lv[x], -km2[x]))
+        if c in known:
+            all_ = up + ([own] if own is not None else [])
+            d = [x for x in all_ if lv[x] in known[c]['dept']] or [x for x in all_ if lv[x] in known[c]['region']]
+            d = d[-1] if d else own
+            r = [x for x in all_ if d is not None and lv[x] in known[c]['region'] and lv[x] <= lv[d]]
+            r = r[-1] if r else d
+        else:
+            r = up[0] if up else own
+            d = up[1] if len(up) > 1 else r
+        return d, r
+
+    # Découpages de chaque ville (tous niveaux sous le sien) ; Runcover choisit ensuite lequel afficher.
+    parts = collections.defaultdict(list)
+    fine = np.array([i for i in range(n) if 4 <= lv[i] <= 10 and names[i][0]])
+    for i, j in zip(*cover.query(rep[fine], predicate='intersects')):
+        x, c = fine[i], have[j]
+        if x != c and lv[x] > lv[c] and km2[x] < .95 * km2[c]:
+            parts[c].append(x)
+    for c in list(parts):
+        ok = []
+        for l, group in collections.Counter(int(lv[x]) for x in parts[c]).items():
+            mine = [x for x in parts[c] if lv[x] == l]
+            if group >= 2 and sum(km2[x] for x in mine) >= .25 * km2[c] and group <= 400:
+                ok += mine
+        if ok: parts[c] = ok
+        else: del parts[c]
+    need = {ids[x] for x in have} | {ids[x] for p in parts.values() for x in p}
+    say('découpages', len(parts))
+
+    # Contours précis (3 m) des seuls territoires retenus.
+    exact = {}
+    db.execute('CREATE TABLE need(id BIGINT)')
+    db.execute('INSERT INTO need SELECT unnest(?)', [[int(x) for x in need]])
+    for f in files:
+        cur = db.execute(f"SELECT c.id, ST_AsWKB(ST_SimplifyPreserveTopology(c.geometry, 0.00003)) FROM '{f}' c JOIN need USING (id)")
+        while rows := cur.fetchmany(5000):
+            for r, g in zip(rows, shapely.from_wkb([bytes(r[1]) for r in rows])):
+                exact[r[0]] = gzip.compress(json.dumps(packed(g if g.is_valid else shapely.make_valid(g)), separators=(',', ':')).encode(), 1)
+    say('contours précis', len(exact))
+    shape = lambda i: json.loads(gzip.decompress(exact[i])) if i in exact else []
+
+    # Écriture : un fichier par région z5. Les fiches d'abord, puis, par bloc z9, la liste des villes qui le touchent.
+    out, refs = {}, collections.defaultdict(lambda: collections.defaultdict(list))
+    os.makedirs('villes', exist_ok=True)
+    def write(rec, bounds, spot, area):
+        x5, y5 = tile(spot.x, spot.y, 5)
+        if (x5, y5) not in out:
+            out[x5, y5] = open(f'villes/{x5}-{y5}.tmp', 'wb')
+        f = out[x5, y5]
+        blob = gzip.compress(json.dumps(rec, ensure_ascii=False, separators=(',', ':')).encode(), 9)
+        ref = [rec['code'], *[round(v, 5) for v in bounds], round(area, 1), x5, y5, f.tell(), len(blob)]
+        f.write(blob)
+        a, b = tile(bounds[0], bounds[3], 9), tile(bounds[2], bounds[1], 9)
+        for bx in range(a[0], b[0] + 1):
+            for by_ in range(a[1], b[1] + 1):
+                refs[bx >> 4, by_ >> 4][bx, by_].append(ref)
+    done, kinds = 0, collections.Counter()
+    for k, x in enumerate(have):
+        c = country[x]
+        if not c or c == 'FR':
+            continue
+        d, r = parents(k, c, x)
+        g = shape(ids[x])
+        if not g:
+            continue
+        rec = {'code': f'{c}{ids[x]}', 'iso': c, 'pays': country_name.get(c, c), 'nom': label(x), 'niveau': int(lv[x]), 'osm': int(ids[x]), 'km2': round(float(km2[x]), 1), 'regle': taken[x],
+               'dept': [f'{c}-{ids[d]}', label(d)], 'region': label(r), 'contour': g,
+               'morceaux': [[int(ids[p]), int(lv[p]), label(p), shape(ids[p])] for p in parts.get(x, ())]}
+        write(rec, geo[x].buffer(.0006).bounds, rep[x], float(km2[x])); done += 1; kinds[taken[x]] += 1
+    for k, (i, g) in enumerate(circles):
+        r = nodes[i]
+        c = iso[where[i]]
+        d, up = parents(len(have) + k, c, None)
+        area = g.area * 111.32 * 110.57 * math.cos(math.radians(r[7]))
+        nom = r[2] or r[3] or r[1]
+        code = f'{c}n{r[8]}'
+        rec = {'code': code, 'iso': c, 'pays': country_name.get(c, c), 'nom': nom, 'niveau': 0, 'osm': None, 'km2': round(area, 1), 'regle': 'cercle',
+               'dept': [f'{c}-{ids[d]}', label(d)] if d is not None else [f'{c}-0', country_name.get(c, c)], 'region': label(up) if up is not None else country_name.get(c, c),
+               'contour': packed(g), 'morceaux': []}
+        write(rec, g.bounds, shapely.Point(r[6], r[7]), area); kinds['cercle'] += 1
+    for f in out.values(): f.close()
+    say('fiches', dict(kinds))
+    for (x5, y5) in set(refs) | set(out):
+        body, blocks = b'', []
+        size = os.path.getsize(f'villes/{x5}-{y5}.tmp') if (x5, y5) in out else 0
+        for (bx, by_), l in sorted(refs[x5, y5].items()):
+            z = gzip.compress(json.dumps(sorted(l, key=lambda r: r[5]), separators=(',', ':')).encode(), 9)
+            blocks.append([bx, by_, size + len(body), len(z)]); body += z
+        head = gzip.compress(json.dumps({'v': 1, 'z': 5, 'x': x5, 'y': y5, 'publication': TAG, 'blocs': blocks}, separators=(',', ':')).encode(), 9)
+        with open(f'villes/villes-{x5}-{y5}.rcv', 'wb') as o:
+            o.write(b'RCV1' + struct.pack('<I', len(head)) + head)
+            if size:
+                with open(f'villes/{x5}-{y5}.tmp', 'rb') as i:
+                    while b := i.read(1 << 22): o.write(b)
+            o.write(body)
+        if size: os.remove(f'villes/{x5}-{y5}.tmp')
+    say('fichiers', len(set(refs) | set(out)))
+
+    # Contrôle : la ville trouvée pour chacun des 924 points d'essai.
+    pts = json.load(open(f'{HERE}/points.json'))
+    pp = shapely.points([(p[5], p[4]) for p in pts])
+    hit = collections.defaultdict(list)
+    for i, j in zip(*cover.query(pp, predicate='intersects')): hit[i].append(have[j])
+    ci = shapely.STRtree([c[1] for c in circles]) if circles else None
+    inc = collections.defaultdict(list)
+    if ci is not None:
+        for i, j in zip(*ci.query(pp, predicate='intersects')): inc[i].append(circles[j])
+    res = []
+    for i, p in enumerate(pts):
+        if hit[i]:
+            x = min(hit[i], key=lambda x: km2[x]); res.append([p[0], taken[x], [int(ids[x]), int(lv[x]), label(x), round(float(km2[x]), 1)], len(parts.get(x, ()))])
+        elif inc[i]:
+            j, g = inc[i][0]; res.append([p[0], 'cercle', [None, 0, nodes[j][2] or nodes[j][1], round(g.area * 12300 * math.cos(math.radians(p[4])), 1)], 0])
+        else: res.append([p[0], None, None, 0])
+    json.dump({'essai': res, 'niveaux': auto, 'journal': log}, open('villes-essai.json', 'w'), ensure_ascii=False)
+
+if __name__ == '__main__':
+    main(sys.argv[1])
