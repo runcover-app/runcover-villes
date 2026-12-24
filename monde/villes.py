@@ -148,6 +148,13 @@ def main(source):
             while at[i] < len(c) and c[at[i]] in province:
                 at[i] += 1
     chosen = [x for j, x in enumerate(chosen) if j not in gone]
+    # Le nom affiché est celui de la ville, pas celui de l'administration (« Nairobi », pas « Comté de Nairobi »).
+    called, kept = {}, set(chosen)
+    for i, c in cands.items():
+        if at[i] < len(c) and c[at[i]] in kept:
+            x, r = c[at[i]], nodes[i]
+            if x not in called or people(r) > called[x][0]:
+                called[x] = (people(r), r[2] or r[3] or r[1])
     say('villes nommées', len(chosen))
 
     by = collections.defaultdict(lambda: collections.defaultdict(list))
@@ -256,6 +263,7 @@ def main(source):
             r = [x for x in all_ if d is not None and lv[x] in known[c]['region'] and lv[x] <= lv[d]]
             r = r[-1] if r else d
         else:
+            up = [x for x in up if lv[x] >= 4] or up   # les grandes régions statistiques (niveau 3) ne parlent à personne
             r = up[0] if up else own
             d = up[1] if len(up) > 1 else r
         return d, r
@@ -308,13 +316,13 @@ def main(source):
     done, kinds = 0, collections.Counter()
     for k, x in enumerate(have):
         c = country[x]
-        if not c or c == 'FR':
+        if not c:
             continue
         d, r = parents(k, c, x)
         g = shape(ids[x])
         if not g:
             continue
-        rec = {'code': f'{c}{ids[x]}', 'iso': c, 'pays': country_name.get(c, c), 'nom': label(x), 'niveau': int(lv[x]), 'osm': int(ids[x]), 'km2': round(float(km2[x]), 1), 'regle': taken[x],
+        rec = {'code': f'{c}{ids[x]}', 'iso': c, 'pays': country_name.get(c, c), 'nom': called[x][1] if x in called else label(x), 'niveau': int(lv[x]), 'osm': int(ids[x]), 'km2': round(float(km2[x]), 1), 'regle': taken[x],
                'dept': [f'{c}-{ids[d]}', label(d)], 'region': label(r), 'contour': g,
                'morceaux': [[int(ids[p]), int(lv[p]), label(p), shape(ids[p])] for p in parts.get(x, ())]}
         write(rec, geo[x].buffer(.0006).bounds, rep[x], float(km2[x])); done += 1; kinds[taken[x]] += 1
