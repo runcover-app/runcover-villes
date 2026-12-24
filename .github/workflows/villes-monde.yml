@@ -24,10 +24,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - run: pip install duckdb shapely numpy
-      - run: gh release download "$PUBLICATION" -p 'contours-*.parquet' -p 'lieux.parquet' -D /tmp/src
+      - run: pip install duckdb shapely numpy babel
+      - run: gh release download "$PUBLICATION" -p 'contours-*.parquet' -p 'lieux.parquet' -p 'pays.parquet' -p 'longueurs.bin' -D /tmp/src
       - run: python -u monde/villes.py /tmp/src 2>&1 | tee /tmp/journal.txt; exit ${PIPESTATUS[0]}
-      - run: ls -l villes | awk '{s+=$5} END {print s, NR}'; for i in 1 2 3; do gh release upload "$PUBLICATION" villes/*.rcv --clobber && break; sleep 30; done
+      - run: ls -l villes | awk '{s+=$5} END {print s, NR}'; for i in 1 2 3; do gh release upload "$PUBLICATION" villes/*.rcv villes/totaux.rct --clobber && break; sleep 30; done
       - name: Ranger le contrôle
         if: always()
         run: |
