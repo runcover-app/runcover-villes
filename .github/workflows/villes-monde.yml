@@ -1,0 +1,37 @@
+name: Fichier mondial des villes
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/villes-monde.yml', 'monde/villes.py', 'monde/pays.json']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: villes-monde
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  PUBLICATION: monde-1
+
+jobs:
+  villes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install duckdb shapely numpy
+      - run: gh release download "$PUBLICATION" -p 'contours-*.parquet' -p 'lieux.parquet' -D /tmp/src
+      - run: python -u monde/villes.py /tmp/src 2>&1 | tee /tmp/journal.txt; exit ${PIPESTATUS[0]}
+      - run: ls -l villes | awk '{s+=$5} END {print s, NR}'; for i in 1 2 3; do gh release upload "$PUBLICATION" villes/*.rcv --clobber && break; sleep 30; done
+      - name: Ranger le contrôle
+        if: always()
+        run: |
+          mkdir -p /tmp/r && cp villes-essai.json /tmp/journal.txt /tmp/r/ 2>/dev/null; cd /tmp/r
+          git init -q -b villes-resultats && git config user.name "Runcover" && git config user.email "supportruncover@gmail.com"
+          git add -A && git commit -qm "Contrôle des villes" --allow-empty
+          git push -f "https://x-access-token:$GH_TOKEN@github.com/$GH_REPO" villes-resultats
