@@ -3,7 +3,7 @@ name: Fichier mondial des villes
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/villes-monde.yml', 'monde/villes.py', 'monde/formes.py', 'monde/pays.json']
+    paths: ['.github/workflows/villes-monde.yml', 'monde/villes.py', 'monde/formes.py', 'monde/grandes.py', 'monde/pays.json']
   workflow_dispatch:
 
 permissions:
@@ -32,13 +32,16 @@ jobs:
             gh release upload "$PUBLICATION" trame.npz --clobber && mv trame.npz /tmp/src/; }
       - run: gh release download "$PUBLICATION" -p 'contours-*.parquet' -p 'lieux.parquet' -p 'pays.parquet' -p 'longueurs.bin' -D /tmp/src
       - run: python -u monde/villes.py /tmp/src 2>&1 | tee /tmp/journal.txt; exit ${PIPESTATUS[0]}
-      - name: Les villes qui ont une limite officielle n'ont pas bougé
+      - name: Seules les grandes villes coupées en morceaux ont bougé
         run: |
           python - <<'E'
           import json
-          k = json.load(open('villes-essai.json'))['journal']['fiches'][1]
-          print(k)
-          assert (k['nom'], k['niveau'], k['au-dessus'], k['reste']) == (35560, 168509, 127, 591)
+          essai = json.load(open('villes-essai.json')); k = essai['journal']['fiches'][1]; avant = essai['journal']['couverture'][1]
+          print(k, avant)
+          assert (avant['nom'], avant['niveau'], avant['au-dessus'], avant['reste']) == (35652, 168509, 127, 591)
+          assert 300 < k['réunie'] + k['entière'] < 450
+          assert sum(k[x] for x in ('nom', 'niveau', 'au-dessus', 'reste')) > 201500
+          assert not {g[2] for g in essai['grandes']} & {'FR', 'BE', 'CH', 'LU', 'MC', 'ES', 'PT', 'IT', 'DE', 'NL', 'AT', 'IE', 'PL', 'GR'}
           assert k['bâti'] > 50000 and k.get('cercle', 0) < 5000
           E
       - run: ls -l villes | awk '{s+=$5} END {print s, NR}'; for i in 1 2 3; do gh release upload "$PUBLICATION" villes/*.rcv villes/totaux.rct --clobber && break; sleep 30; done
