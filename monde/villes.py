@@ -6,11 +6,13 @@ Pays déjà réglés (pays.json) : leurs niveaux administratifs. Partout ailleur
      un pays entier qui est lui-même une ville (même identifiant) est une ville ;
   2. le niveau le plus fréquent parmi ces villes est le niveau communal du pays : il couvre le reste ;
      un morceau de moins de 8 km² laisse la place au territoire au-dessus ;
-  3. là où aucune limite n'existe, un cercle autour du centre habité, selon sa population."""
-import collections, gzip, json, math, os, re, struct, subprocess, sys, time, unicodedata
+  3. là où aucune limite n'existe, le bâti continu autour du centre, lu dans les rues (formes.py) ;
+     un cercle selon la population seulement s'il n'y a aucune rue."""
+import collections, gzip, json, math, multiprocessing, os, re, struct, subprocess, sys, time, unicodedata
 import duckdb, numpy as np, shapely
 from babel import Locale
 from shapely.affinity import scale as stretch
+from formes import Trame, forme
 
 TAG = os.environ.get('PUBLICATION', 'monde-1')
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -70,6 +72,9 @@ def longueur(areas, table):
         at = np.searchsorted(key, row * 16384 + col)
         out[x] = float((cum[at[1::2]] - cum[at[0::2]]).sum() / 1000)
     return out
+
+def dessiner(job):
+    return forme(main.trame, *job)
 
 def main(source):
     conf = json.load(open(f'{HERE}/pays.json'))
@@ -256,40 +261,53 @@ def main(source):
         add([x for c, top in auto.items() if l < (top or 9) for x in by[c][l] if MIN <= km2[x] <= FILL], 'reste')
     say('couverture', collections.Counter(taken.values()))
 
-    # Lieux habités hors de toute ville : un cercle, sans mordre sur les villes ni sur les cercles déjà posés.
+    # Lieux habités hors de toute ville : leur bâti, sans mordre sur les villes ni sur les lieux déjà posés.
     have = np.array(list(taken))
     cover = shapely.STRtree(geo[have])
     out_of = np.ones(len(nodes), bool)
     out_of[np.unique(cover.query(npts, predicate='intersects')[0])] = False
     free = sorted(np.nonzero(out_of & (where >= 0))[0], key=lambda i: -people(nodes[i]))
-    circles, grid = [], collections.defaultdict(list)
+    free = [i for i in free if abs(nodes[i][7]) <= 80 and abs(nodes[i][6]) <= 179.5]
+    say('lieux sans limite', len(free))
+    grille = np.load(f'{source}/trame.npz')
+    main.trame = Trame(grille['carres'], grille['cases'])
+    circles, grid, ronds = [], collections.defaultdict(list), set()
     turn = np.linspace(0, 2 * np.pi, 49)[:-1]
-    for i in free:
-        r = nodes[i]
-        x, y = r[6], r[7]
-        if abs(y) > 80 or abs(x) > 179.5:
-            continue
-        radius = max(2.5, min(20, 1.6 * math.sqrt(people(r) / 4000 / math.pi))) / 111.0
-        k = math.cos(math.radians(y))
+    size_of = lambda i: max(2.5, min(20, 1.6 * math.sqrt(people(nodes[i]) / 4000 / math.pi)))
+    def around(x, y):
         cell = (int(x // .5), int(y // .5))
-        near = [circles[c] for a in range(-1, 2) for b in range(-1, 2) for c in grid.get((cell[0] + a, cell[1] + b), ())]
-        p = shapely.Point(x, y)
-        if any(shapely.contains(q[1], p) for q in near):
-            continue
-        g = shapely.Polygon(np.stack([x + radius / k * np.cos(turn), y + radius * np.sin(turn)], 1))
-        cut = [q[1] for q in near if g.intersects(q[1])] + [geo[have[j]] for j in cover.query(g, predicate='intersects')]
-        if cut:
-            g = g.difference(shapely.union_all(cut))
-            if g.geom_type != 'Polygon':
-                g = next((q for q in getattr(g, 'geoms', []) if q.geom_type == 'Polygon' and q.contains(p)), None)
-            if g is None or g.is_empty:
-                continue
-        a, b, c, d = g.bounds
-        for gx in range(int(a // .5), int(c // .5) + 1):
-            for gy in range(int(b // .5), int(d // .5) + 1):
-                grid[gx, gy].append(len(circles))
-        circles.append((i, g))
-    say('cercles', len(circles))
+        return [circles[c] for a in range(-1, 2) for b in range(-1, 2) for c in grid.get((cell[0] + a, cell[1] + b), ())]
+    covered = lambda i: any(shapely.contains(q[1], shapely.Point(nodes[i][6], nodes[i][7])) for q in around(nodes[i][6], nodes[i][7]))
+    # Par vagues, des plus peuplés aux plus petits : les banlieues déjà prises ne sont pas redessinées.
+    with multiprocessing.get_context('fork').Pool(os.cpu_count()) as pool:
+        start, wave = 0, 500
+        while start < len(free):
+            todo = [i for i in free[start:start + wave] if not covered(i)]
+            start += wave; wave = min(wave * 2, 60000)
+            shapes = pool.imap(dessiner, [(nodes[i][6], nodes[i][7], size_of(i)) for i in todo], chunksize=16)
+            for i, g in zip(todo, shapes):
+                x, y = nodes[i][6], nodes[i][7]
+                if covered(i):
+                    continue
+                if g is None:
+                    radius = size_of(i) / 111.0
+                    k = math.cos(math.radians(y))
+                    g = shapely.Polygon(np.stack([x + radius / k * np.cos(turn), y + radius * np.sin(turn)], 1))
+                    ronds.add(i)
+                cut = [q[1] for q in around(x, y) if g.intersects(q[1])] + [geo[have[j]] for j in cover.query(g, predicate='intersects')]
+                if cut:
+                    # Une ville voisine peut couper le lieu en deux : il garde son plus grand morceau.
+                    g = g.difference(shapely.union_all(cut))
+                    g = max((q for q in getattr(g, 'geoms', [g]) if q.geom_type == 'Polygon' and not q.is_empty), key=lambda q: q.area, default=None)
+                    if g is None or g.area * 111.32 * 110.57 * math.cos(math.radians(y)) < .2:
+                        continue
+                a, b, c, d = g.bounds
+                for gx in range(int(a // .5), int(c // .5) + 1):
+                    for gy in range(int(b // .5), int(d // .5) + 1):
+                        grid[gx, gy].append(len(circles))
+                circles.append((i, g))
+    say('cercles restants', sum(i in ronds for i, _ in circles))
+    say('lieux dessinés', len(circles))
 
     # Département et région de chaque ville : les territoires qui la contiennent.
     anc = np.array([i for i in range(n) if 3 <= lv[i] <= 9])
@@ -379,12 +397,12 @@ def main(source):
         area = g.area * 111.32 * 110.57 * math.cos(math.radians(r[7]))
         nom = r[2] or r[3] or r[1]
         code = f'{c}n{r[8]}'
-        rec = {'code': code, 'iso': c, 'pays': country_name.get(c, c), 'nom': nom, 'niveau': 0, 'osm': None, 'km2': round(area, 1), 'regle': 'cercle',
+        rec = {'code': code, 'iso': c, 'pays': country_name.get(c, c), 'nom': nom, 'niveau': 0, 'osm': None, 'km2': round(area, 1), 'regle': 'cercle' if i in ronds else 'bâti',
                'dept': [f'{c}-{ids[d]}', label(d)] if d is not None else [f'{c}-0', country_name.get(c, c)], 'region': label(up) if up is not None else country_name.get(c, c),
                'contour': packed(g), 'morceaux': []}
         if d is not None: above_of[c][0][rec['dept'][0]] = d
         if up is not None: above_of[c][1].setdefault(rec['region'], set()).add(up)
-        write(rec, g.bounds, shapely.Point(r[6], r[7]), area); kinds['cercle'] += 1
+        write(rec, g.bounds, shapely.Point(r[6], r[7]), area); kinds[rec['regle']] += 1
     for f in out.values(): f.close()
     say('fiches', dict(kinds))
     for (x5, y5) in set(refs) | set(out):
@@ -433,7 +451,7 @@ def main(source):
         if hit[i]:
             x = min(hit[i], key=lambda x: km2[x]); res.append([p[0], taken[x], [int(ids[x]), int(lv[x]), label(x), round(float(km2[x]), 1)], len(parts.get(x, ()))])
         elif inc[i]:
-            j, g = inc[i][0]; res.append([p[0], 'cercle', [None, 0, nodes[j][2] or nodes[j][1], round(g.area * 12300 * math.cos(math.radians(p[4])), 1)], 0])
+            j, g = inc[i][0]; res.append([p[0], 'cercle' if j in ronds else 'bâti', [None, 0, nodes[j][2] or nodes[j][1], round(g.area * 12300 * math.cos(math.radians(p[4])), 1)], 0])
         else: res.append([p[0], None, None, 0])
     json.dump({'essai': res, 'niveaux': auto, 'journal': log}, open('villes-essai.json', 'w'), ensure_ascii=False)
 
