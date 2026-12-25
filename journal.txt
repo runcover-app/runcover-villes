@@ -1,0 +1,17 @@
+contours 278 754300
+pays sans contour 278 ['AS', 'AW', 'AX', 'BL', 'BQ', 'BV', 'CC', 'CN', 'CW', 'CX', 'GF', 'GP', 'GU', 'HK', 'HM', 'IN', 'MF', 'MO', 'MP', 'MQ', 'NC', 'NF', 'PF', 'PM', 'PR', 'PS', 'RE', 'SX', 'TF', 'VI', 'WF', 'YT']
+pays 360 None
+lieux 551 1670409
+candidats 569 40661
+villes nommées 571 35649
+niveaux 571 None
+couverture 575 Counter({'niveau': 168509, 'nom': 35652, 'reste': 591, 'au-dessus': 127})
+grandes villes 588 380
+lieux sans limite 599 156227
+cercles restants 1344 4543
+lieux dessinés 1344 110537
+découpages 1379 18930
+contours précis 1531 503656
+fiches 1770 {'nom': 33823, 'niveau': 167407, 'au-dessus': 125, 'reste': 584, 'réunie': 349, 'entière': 31, 'bâti': 105994, 'cercle': 4543}
+fichiers 1773 378
+totaux 1776 [215, 76944952]
