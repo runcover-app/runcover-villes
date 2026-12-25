@@ -3,7 +3,7 @@ name: Fichier mondial des villes
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/villes-monde.yml', 'monde/villes.py', 'monde/pays.json']
+    paths: ['.github/workflows/villes-monde.yml', 'monde/villes.py', 'monde/formes.py', 'monde/pays.json']
   workflow_dispatch:
 
 permissions:
@@ -19,14 +19,28 @@ env:
 jobs:
   villes:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
-      - run: pip install duckdb shapely numpy babel
+      - run: pip install duckdb shapely numpy babel scipy
+      - name: Trame des rues, si elle n'existe pas encore
+        run: |
+          gh release download "$PUBLICATION" -p trame.npz -D /tmp/src 2>/dev/null || {
+            mkdir -p /tmp/r /tmp/src && cd monde && python -u trame.py
+            gh release upload "$PUBLICATION" trame.npz --clobber && mv trame.npz /tmp/src/; }
       - run: gh release download "$PUBLICATION" -p 'contours-*.parquet' -p 'lieux.parquet' -p 'pays.parquet' -p 'longueurs.bin' -D /tmp/src
       - run: python -u monde/villes.py /tmp/src 2>&1 | tee /tmp/journal.txt; exit ${PIPESTATUS[0]}
+      - name: Les villes qui ont une limite officielle n'ont pas bougé
+        run: |
+          python - <<'E'
+          import json
+          k = json.load(open('villes-essai.json'))['journal']['fiches'][1]
+          print(k)
+          assert (k['nom'], k['niveau'], k['au-dessus'], k['reste']) == (35560, 168509, 127, 591)
+          assert k['bâti'] > 50000 and k.get('cercle', 0) < 5000
+          E
       - run: ls -l villes | awk '{s+=$5} END {print s, NR}'; for i in 1 2 3; do gh release upload "$PUBLICATION" villes/*.rcv villes/totaux.rct --clobber && break; sleep 30; done
       - name: Ranger le contrôle
         if: always()
