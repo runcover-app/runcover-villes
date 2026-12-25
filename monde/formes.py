@@ -28,6 +28,38 @@ def case(lon, lat):
 def degres(x, y):
     return x / SIDE * 360 - 180, np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * np.asarray(y) / SIDE))))
 
+def disque(km, cote):
+    k = max(1, round(km / cote))
+    return np.hypot(*np.ogrid[-k:k + 1, -k:k + 1]) <= km / cote + .3
+
+def bati(rues, dedans, cote, centre, rayon_km):
+    """Le bâti continu autour du centre (cases vraies), ou None. `dedans` : la fenêtre où l'on cherche."""
+    gy, gx = np.ogrid[:rues.shape[0], :rues.shape[1]]
+    ecart = np.hypot(gy + .5 - centre[0], gx + .5 - centre[1]) * cote
+    # Bâti : au moins deux cases sur cinq ont une rue dans les 400 m. Une route seule n'y suffit pas.
+    # Là où la campagne aussi est pleine de chemins, on exige de plus en plus serré jusqu'à voir le bord.
+    rond = disque(.4, cote).astype(np.float32)
+    part = ndimage.convolve(rues.astype(np.float32), rond / rond.sum(), mode='constant')
+    bord = dedans & (ecart > .93 * ecart[dedans].max())
+    corps = None
+    for seuil in (.4, .5, .6, .7, .8, .9):
+        dense = (part >= seuil) & dedans
+        label, _ = ndimage.label(dense, np.ones((3, 3)))
+        pres = np.where(label > 0, ecart, np.inf)
+        at = np.unravel_index(np.argmin(pres), pres.shape)
+        if pres[at] > max(1, .35 * rayon_km):
+            break
+        essai = label == label[at]
+        # Les quartiers détachés de moins de 600 m (rivière, voie ferrée, parc) en font partie.
+        proches = np.unique(label[ndimage.binary_dilation(essai, disque(.6, cote)) & (label > 0)])
+        essai = np.isin(label, proches[proches > 0])
+        if essai.sum() * cote * cote < KM2_MIN:
+            break
+        corps = essai
+        if (corps & bord).sum() <= .1 * bord.sum():
+            break
+    return corps
+
 def forme(trame, lon, lat, rayon_km):
     """Polygone (lon, lat) du lieu, ou None s'il n'y a aucune rue. `rayon_km` : taille attendue."""
     cote = 40075.017 * math.cos(math.radians(lat)) / SIDE          # km d'une case
@@ -43,37 +75,15 @@ def forme(trame, lon, lat, rayon_km):
     rues = (rues > 0) & (ecart <= loin)
     if not rues.any():
         return None
-    disque = lambda km: np.hypot(*np.ogrid[-(k := max(1, round(km / cote))):k + 1, -k:k + 1]) <= km / cote + .3
-    # Bâti : au moins deux cases sur cinq ont une rue dans les 400 m. Une route seule n'y suffit pas.
-    # Là où la campagne aussi est pleine de chemins, on exige de plus en plus serré jusqu'à voir le bord.
-    rond = disque(.4).astype(np.float32)
-    part = ndimage.convolve(rues.astype(np.float32), rond / rond.sum(), mode='constant')
-    bord = (ecart <= loin) & (ecart > .93 * loin)
-    corps = None
-    for seuil in (.4, .5, .6, .7, .8, .9):
-        dense = (part >= seuil) & (ecart <= loin)
-        label, _ = ndimage.label(dense, np.ones((3, 3)))
-        pres = np.where(label > 0, ecart, np.inf)
-        at = np.unravel_index(np.argmin(pres), pres.shape)
-        if pres[at] > max(1, .35 * rayon_km):
-            break
-        essai = label == label[at]
-        # Les quartiers détachés de moins de 600 m (rivière, voie ferrée, parc) en font partie.
-        proches = np.unique(label[ndimage.binary_dilation(essai, disque(.6)) & (label > 0)])
-        essai = np.isin(label, proches[proches > 0])
-        if essai.sum() * cote * cote < KM2_MIN:
-            break
-        corps = essai
-        if (corps & bord).sum() <= .1 * bord.sum():
-            break
+    corps = bati(rues, ecart <= loin, cote, (cy - y0, cx - x0), rayon_km)
     if corps is None:
         # Hameau : ses rues, jusqu'à 1,2 km du centre (ou de la rue la plus proche).
         d = np.where(rues, ecart, np.inf); at = np.unravel_index(np.argmin(d), d.shape)
         if d[at] > rayon_km:
             return None
         corps = rues & (np.hypot(gx - at[1], gy - at[0]) * cote <= 1.2)
-        corps = ndimage.binary_dilation(corps, disque(.15))
-    corps = ndimage.binary_fill_holes(ndimage.binary_closing(np.pad(corps, n), disque(.5))[n:-n, n:-n] | corps)
+        corps = ndimage.binary_dilation(corps, disque(.15, cote))
+    corps = ndimage.binary_fill_holes(ndimage.binary_closing(np.pad(corps, n), disque(.5, cote))[n:-n, n:-n] | corps)
     ys, xs = np.nonzero(corps)
     # Tout se fait en kilomètres autour du centre, puis revient en degrés.
     a, b = (xs + x0 - cx) * cote, (ys + y0 - cy) * cote
@@ -87,3 +97,27 @@ def forme(trame, lon, lat, rayon_km):
     g = morceaux[0]
     g = shapely.transform(g, lambda c: np.stack(degres(c[:, 0] / cote + cx, c[:, 1] / cote + cy), 1))
     return g if g.is_valid else None
+
+
+def urbain(trame, g):
+    """Part des rues d'un territoire qui sont en pleine ville : une rue dans au moins la moitié des
+    cases à 400 m à la ronde ; et l'étendue de cette pleine ville, en km², et son milieu."""
+    w, s, e, h = g.bounds
+    cote = 40075.017 * math.cos(math.radians((s + h) / 2)) / SIDE
+    n = round(.4 / cote) + 1
+    (ax, ay), (bx, by) = case(w, h), case(e, s)
+    a, b, c, d = int(ax) - n, int(ay) - n, int(bx) + n, int(by) + n
+    if a < 0 or b < 0 or c >= SIDE or d >= SIDE or (c - a) * (d - b) > 6e6:   # 250 km de côté : pas un bout de ville
+        return 0, 0, None
+    rues = trame.fenetre(a, b, c, d) > 0
+    y, x = np.nonzero(rues)
+    ok = shapely.contains_xy(g, *degres(x + a + .5, y + b + .5)) if len(x) else np.zeros(0, bool)
+    if not ok.any():
+        return 0, 0, None
+    rond = disque(.4, cote).astype(np.float32)
+    part = ndimage.convolve(rues.astype(np.float32), rond / rond.sum(), mode='constant')
+    plein = part[y[ok], x[ok]] >= .5
+    if not plein.any():
+        return 0, 0, None
+    u, v = degres(np.median(x[ok][plein]) + a + .5, np.median(y[ok][plein]) + b + .5)
+    return float(plein.mean()), float(plein.sum()) * cote * cote, (float(u), float(v))

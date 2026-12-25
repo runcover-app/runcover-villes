@@ -6,13 +6,15 @@ Pays déjà réglés (pays.json) : leurs niveaux administratifs. Partout ailleur
      un pays entier qui est lui-même une ville (même identifiant) est une ville ;
   2. le niveau le plus fréquent parmi ces villes est le niveau communal du pays : il couvre le reste ;
      un morceau de moins de 8 km² laisse la place au territoire au-dessus ;
-  3. là où aucune limite n'existe, le bâti continu autour du centre, lu dans les rues (formes.py) ;
+  3. une grande ville que son pays découpe en morceaux est réunie (grandes.py) ;
+  4. là où aucune limite n'existe, le bâti continu autour du centre, lu dans les rues (formes.py) ;
      un cercle selon la population seulement s'il n'y a aucune rue."""
 import collections, gzip, json, math, multiprocessing, os, re, struct, subprocess, sys, time, unicodedata
 import duckdb, numpy as np, shapely
 from babel import Locale
 from shapely.affinity import scale as stretch
 from formes import Trame, forme
+import grandes
 
 TAG = os.environ.get('PUBLICATION', 'monde-1')
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +52,9 @@ def packed(g):
             out.append(rings)
     return out
 
+def unpacked(polygons):
+    return shapely.make_valid(shapely.MultiPolygon([(rings[0], rings[1:]) for rings in ([np.cumsum(np.array(r).reshape(-1, 2), 0) / 1e6 for r in p] for p in polygons)]))
+
 def longueur(areas, table):
     """Kilomètres de rues dans chaque territoire : somme des carrés z14 dont le centre est dedans."""
     key, cum, out = table[:, 0].astype(np.int64), np.concatenate([[0], np.cumsum(table[:, 1], dtype=np.float64)]), {}
@@ -72,6 +77,9 @@ def longueur(areas, table):
         at = np.searchsorted(key, row * 16384 + col)
         out[x] = float((cum[at[1::2]] - cum[at[0::2]]).sum() / 1000)
     return out
+
+def reunir(job):
+    return grandes.reunir(main.trame, *job, *main.aires)
 
 def dessiner(job):
     return forme(main.trame, *job)
@@ -261,6 +269,58 @@ def main(source):
         add([x for c, top in auto.items() if l < (top or 9) for x in by[c][l] if MIN <= km2[x] <= FILL], 'reste')
     say('couverture', collections.Counter(taken.values()))
 
+    # Grandes villes coupées en morceaux.
+    grille = np.load(f'{source}/trame.npz')
+    main.trame = Trame(grille['carres'], grille['cases'])
+    wide = np.array([i for i in range(n) if lv[i] >= 3 and km2[i] <= 100000])
+    wide_tree = shapely.STRtree(geo[wide])
+    named = lambda r: set(filter(None, (norm(x) for x in r[1:4])))
+    cities = [(i, nodes[i], named(nodes[i])) for i in sorted((i for i, r in enumerate(nodes) if r[0] == 'city' and r[5] >= grandes.PEUPLEE), key=lambda i: -people(nodes[i]))]
+    todo = grandes.reperer(main.trame, cities, wide_tree, wide, taken, geo, lv, km2, wd, same)
+    main.aires = (wide_tree, wide, geo, lv, rep, km2)
+    with multiprocessing.get_context('fork').Pool(os.cpu_count()) as pool:
+        jobs = {i: pool.apply_async(reunir, ((nodes[i], people(nodes[i]), top, level),)) for i, top, level in todo if level}
+        found = {i: j.get() for i, j in jobs.items()}
+    members, bilan, fresh, extra = {}, [], [], collections.defaultdict(list)
+    def cells_of(shape):
+        a, b, c, d = shape.bounds
+        return [(x, y) for x in range(math.floor(a), math.floor(c) + 1) for y in range(math.floor(b), math.floor(d) + 1)]
+    def under(shape, limit):
+        """Villes déjà prises, plus petites, dont le milieu est dans ce contour."""
+        return [x for x in (wide[j] for j in wide_tree.query(shape, predicate='intersects')) if x in taken and km2[x] < limit and shapely.intersects(shape, rep[x])]
+    for i, top, level in todo:
+        node, spot = nodes[i], shapely.Point(nodes[i][6], nodes[i][7])
+        if any(shapely.intersects(g, spot) for _, g in extra[math.floor(spot.x), math.floor(spot.y)]):
+            continue   # déjà un quartier d'une plus grande ville
+        if level is None:
+            gone, shape, km = under(geo[top], km2[top]), geo[top], float(km2[top])
+            for x in gone: taken.pop(x)
+            taken[top] = 'entière'; called[top] = (people(node), node[2] or node[3] or node[1])
+        else:
+            keep = found[i]
+            if not keep:
+                continue
+            shape = grandes.rassembler(shapely.union_all(geo[np.array(keep)]))
+            for x in {*under(shape, 1e9), *keep}: taken.pop(x, None)
+            x = n + len(members)
+            members[x] = (i, top, keep)
+            km = shape.area * 111.32 * 110.57 * math.cos(math.radians(spot.y))
+            called[x] = (people(node), node[2] or node[3] or node[1])
+            taken[x] = 'réunie'
+            fresh.append((x, shape, km))
+        for cell in cells_of(shape): extra[cell].append((i, shape))
+        bilan.append([node[2] or node[3] or node[1], people(node), iso[where[i]] if where[i] >= 0 else '', 'entière' if level is None else len(found[i]), round(km)])
+    # Une ville réunie se range à la suite des territoires, avec le niveau et le nom de celui du dessus.
+    if fresh:
+        geo = np.concatenate([geo, np.array([f[1] for f in fresh] + [None], dtype=object)[:-1]])
+        lv = np.concatenate([lv, [lv[members[f[0]][1]] for f in fresh]])
+        km2 = np.concatenate([km2, [f[2] for f in fresh]])
+        rep = np.concatenate([rep, shapely.point_on_surface(geo[n:])])
+        country = np.concatenate([country, np.array([country[members[f[0]][2][0]] for f in fresh], dtype=object)])
+        for f in fresh:
+            top = members[f[0]][1]
+            ids.append(None); names.append(names[top]); wd.append(None); iso.append(None)
+    say('grandes villes', len(bilan))
     # Lieux habités hors de toute ville : leur bâti, sans mordre sur les villes ni sur les lieux déjà posés.
     have = np.array(list(taken))
     cover = shapely.STRtree(geo[have])
@@ -269,8 +329,6 @@ def main(source):
     free = sorted(np.nonzero(out_of & (where >= 0))[0], key=lambda i: -people(nodes[i]))
     free = [i for i in free if abs(nodes[i][7]) <= 80 and abs(nodes[i][6]) <= 179.5]
     say('lieux sans limite', len(free))
-    grille = np.load(f'{source}/trame.npz')
-    main.trame = Trame(grille['carres'], grille['cases'])
     circles, grid, ronds = [], collections.defaultdict(list), set()
     turn = np.linspace(0, 2 * np.pi, 49)[:-1]
     size_of = lambda i: max(2.5, min(20, 1.6 * math.sqrt(people(nodes[i]) / 4000 / math.pi)))
@@ -338,6 +396,8 @@ def main(source):
         x, c = fine[i], have[j]
         if x != c and lv[x] > lv[c] and km2[x] < .95 * km2[c]:
             parts[c].append(x)
+    for x, (_, _, keep) in members.items():   # les districts réunis sont tous dans le découpage
+        parts[x] += [y for y in keep if y not in parts[x]]
     for c in list(parts):
         ok = []
         for l, group in collections.Counter(int(lv[x]) for x in parts[c]).items():
@@ -346,7 +406,7 @@ def main(source):
                 ok += mine
         if ok: parts[c] = ok
         else: del parts[c]
-    need = {ids[x] for x in have} | {ids[x] for p in parts.values() for x in p}
+    need = {ids[x] for x in have if x < n} | {ids[x] for p in parts.values() for x in p} | {ids[x] for _, _, keep in members.values() for x in keep}
     say('découpages', len(parts))
 
     # Contours précis (3 m) des seuls territoires retenus.
@@ -360,6 +420,10 @@ def main(source):
                 exact[r[0]] = gzip.compress(json.dumps(packed(g if g.is_valid else shapely.make_valid(g)), separators=(',', ':')).encode(), 1)
     say('contours précis', len(exact))
     shape = lambda i: json.loads(gzip.decompress(exact[i])) if i in exact else []
+    def joined(keep):
+        """Réunion des contours précis ; les fentes de quelques mètres entre voisins se referment."""
+        g = shapely.union_all([unpacked(shape(ids[x])) for x in keep]).buffer(.0002, join_style='mitre').buffer(-.0002, join_style='mitre')
+        return packed(shapely.simplify(grandes.rassembler(g), .00003))
 
     # Écriture : un fichier par région z5. Les fiches d'abord, puis, par bloc z9, la liste des villes qui le touchent.
     out, refs = {}, collections.defaultdict(lambda: collections.defaultdict(list))
@@ -382,10 +446,12 @@ def main(source):
         if not c:
             continue
         d, r = parents(k, c, x)
-        g = shape(ids[x])
+        d, r = (members[v][1] if v in members else v for v in (d, r))   # une ville réunie n'a pas de numéro officiel : celui du dessus
+        g = joined(members[x][2]) if x in members else shape(ids[x])
         if not g:
             continue
-        rec = {'code': f'{c}{ids[x]}', 'iso': c, 'pays': country_name.get(c, c), 'nom': called[x][1] if x in called else label(x), 'niveau': int(lv[x]), 'osm': int(ids[x]), 'km2': round(float(km2[x]), 1), 'regle': taken[x],
+        own_id = f'n{nodes[members[x][0]][8]}' if x in members else ids[x]
+        rec = {'code': f'{c}{own_id}', 'iso': c, 'pays': country_name.get(c, c), 'nom': called[x][1] if x in called else label(x), 'niveau': int(lv[x]), 'osm': None if x in members else int(ids[x]), 'km2': round(float(km2[x]), 1), 'regle': taken[x],
                'dept': [f'{c}-{ids[d]}', label(d)], 'region': label(r), 'contour': g,
                'morceaux': [[int(ids[p]), int(lv[p]), label(p), shape(ids[p])] for p in parts.get(x, ())]}
         above_of[c][0][rec['dept'][0]] = d; above_of[c][1].setdefault(rec['region'], set()).add(r)
@@ -449,11 +515,11 @@ def main(source):
     res = []
     for i, p in enumerate(pts):
         if hit[i]:
-            x = min(hit[i], key=lambda x: km2[x]); res.append([p[0], taken[x], [int(ids[x]), int(lv[x]), label(x), round(float(km2[x]), 1)], len(parts.get(x, ()))])
+            x = min(hit[i], key=lambda x: km2[x]); res.append([p[0], taken[x], [int(ids[x] or 0), int(lv[x]), label(x), round(float(km2[x]), 1)], len(parts.get(x, ()))])
         elif inc[i]:
             j, g = inc[i][0]; res.append([p[0], 'cercle' if j in ronds else 'bâti', [None, 0, nodes[j][2] or nodes[j][1], round(g.area * 12300 * math.cos(math.radians(p[4])), 1)], 0])
         else: res.append([p[0], None, None, 0])
-    json.dump({'essai': res, 'niveaux': auto, 'journal': log}, open('villes-essai.json', 'w'), ensure_ascii=False)
+    json.dump({'essai': res, 'niveaux': auto, 'journal': log, 'grandes': bilan}, open('villes-essai.json', 'w'), ensure_ascii=False)
 
 if __name__ == '__main__':
     main(sys.argv[1])
