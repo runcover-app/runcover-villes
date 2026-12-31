@@ -15,7 +15,11 @@ Quartiers, en Europe (pays.json, « europe ») : la copie choisit elle-même les
   b. une seule langue par niveau : le nom local s'il est en lettres latines, sinon sa version latine officielle,
      sinon l'anglais, si tous les morceaux l'ont ; sinon le nom local ;
   c. le mot administratif que les morceaux partagent est retiré, sauf s'il ne reste qu'un numéro ;
-  d. la ville porte le nom du lieu, pas celui de l'administration (« Göteborg », pas « Göteborgs Stad »)."""
+  d. la ville porte le nom du lieu, pas celui de l'administration (« Göteborg », pas « Göteborgs Stad »).
+
+Pays sans découpage officiel sous la commune (pays.json, « points ») : la règle a s'applique aussi ; une ville qu'elle
+laisse sans quartiers prend les grands quartiers qu'OpenStreetMap ne connaît que comme des points (place = suburb ou
+quarter), s'il y en a au moins trois : chaque rue va au point le plus proche, sur un seul niveau."""
 import collections, gzip, json, math, multiprocessing, os, re, struct, subprocess, sys, time, unicodedata
 import duckdb, numpy as np, shapely
 from babel import Locale
@@ -151,7 +155,7 @@ def dessiner(job):
 
 def main(source):
     conf = json.load(open(f'{HERE}/pays.json'))
-    known, forced, europe = conf['pays'], set(conf['villes_designees']), set(conf['europe'])
+    known, forced, europe, semes = conf['pays'], set(conf['villes_designees']), set(conf['europe']), set(conf['points'])
     db = duckdb.connect()
     db.execute('INSTALL spatial; LOAD spatial;')
     ids, lv, names, wd, iso, geo = [], [], [], [], [], []
@@ -492,7 +496,7 @@ def main(source):
         else: del parts[c]
     # Europe : le découpage affiché et ses noms sont choisis ici (règles a à c).
     niveaux, surnom = {}, {}
-    for c in (c for c in have if country[c] in europe):
+    for c in (c for c in have if country[c] in europe or country[c] in semes):
         zone = geo[c]
         ps = [x for x in parts.get(c, ()) if zone.contains(shapely.point_on_surface(geo[x])) and geo[x].area < .9 * zone.area]
         if len(ps) > 1:   # noyé dans ses voisins du même niveau : écarté, du plus petit au plus grand
@@ -514,13 +518,33 @@ def main(source):
         keep = []
         for l in niveaux[c]:
             mine = [x for x in ps if lv[x] == l]
-            raw = [(names[x][0], {**latn.get((ids[x], l), {}), 'en': names[x][2]}) for x in mine]
-            for x, nom in zip(mine, sans_mot_commun(langue(raw))):
-                surnom[c, x] = nom
+            if country[c] in europe:
+                raw = [(names[x][0], {**latn.get((ids[x], l), {}), 'en': names[x][2]}) for x in mine]
+                for x, nom in zip(mine, sans_mot_commun(langue(raw))):
+                    surnom[c, x] = nom
             keep += mine
         if keep: parts[c] = keep
         else: parts.pop(c, None)
     say('découpages d\'Europe', [len(niveaux), sum(1 for v in niveaux.values() if v)])
+    # Pays « points » : les villes restées sans quartiers prennent les grands quartiers posés comme points.
+    semis = {}
+    if semes:
+        rows = db.execute(f"""SELECT id, name, (bbox.xmin + bbox.xmax) / 2, (bbox.ymin + bbox.ymax) / 2 FROM '{source}/lieux.parquet'
+          WHERE type = 'node' AND place IN ('suburb', 'quarter') AND name IS NOT NULL AND bbox.xmin IS NOT NULL""").fetchall()
+        bare = np.array([c for c in have if country[c] in semes and not niveaux.get(c)])
+        inside = collections.defaultdict(list)
+        if rows and len(bare):
+            for a, b in zip(*shapely.STRtree(shapely.points([(q[2], q[3]) for q in rows])).query(geo[bare], predicate='intersects')):
+                inside[bare[a]].append(b)
+        for c, found in inside.items():
+            seen, keep = set(), []
+            for j in sorted(found, key=lambda j: rows[j][0]):   # un seul point par nom et par endroit
+                key, spot = norm(rows[j][1]), (round(rows[j][2], 5), round(rows[j][3], 5))
+                if key and key not in seen and spot not in seen:
+                    seen |= {key, spot}; keep.append(rows[j])
+            if len(keep) >= 3:
+                semis[c] = keep; niveaux[c] = [10]
+    say('villes à points', len(semis))
     need = {ids[x] for x in have if x < n} | {ids[x] for p in parts.values() for x in p} | {ids[x] for _, _, keep in members.values() for x in keep}
     say('découpages', len(parts))
 
@@ -570,6 +594,14 @@ def main(source):
                'dept': [f'{c}-{ids[d]}', label(d)], 'region': label(r), 'contour': g,
                'morceaux': [[int(ids[p]), int(lv[p]), surnom.get((x, p), label(p)), shape(ids[p])] for p in parts.get(x, ())]}
         if x in niveaux: rec['niveaux'] = niveaux[x]
+        if x in semis:   # chaque point reçoit ce qui est plus près de lui que des autres, dans la ville
+            zone = unpacked(g)
+            cells = shapely.voronoi_polygons(shapely.MultiPoint([(q[2], q[3]) for q in semis[x]]), extend_to=zone.envelope).geoms
+            at = shapely.STRtree(list(cells))
+            for q in semis[x]:
+                hit = at.query(shapely.Point(q[2], q[3]), predicate='intersects')
+                piece = packed(shapely.simplify(cells[int(hit[0])].intersection(zone), .00003)) if len(hit) else []
+                if piece: rec['morceaux'].append([-int(q[0]), 10, q[1], piece])
         above_of[c][0][rec['dept'][0]] = d; above_of[c][1].setdefault(rec['region'], set()).add(r)
         write(rec, geo[x].buffer(.0006).bounds, rep[x], float(km2[x])); done += 1; kinds[taken[x]] += 1
     for k, (i, g) in enumerate(circles):
@@ -643,6 +675,7 @@ def main(source):
             quartiers.append([nom, None]); continue
         x = min(inside, key=lambda x: km2[x]); by_level = collections.defaultdict(list)
         for p in parts.get(x, ()): by_level[int(lv[p])].append(surnom.get((x, p), label(p)))
+        if x in semis: by_level[10] = [q[1] for q in semis[x]]
         quartiers.append([nom, called[x][1] if x in called else label(x), niveaux.get(x), {l: sorted(v) for l, v in by_level.items()}])
     json.dump({'essai': res, 'niveaux': auto, 'journal': log, 'grandes': bilan, 'quartiers': quartiers}, open('villes-essai.json', 'w'), ensure_ascii=False)
 
