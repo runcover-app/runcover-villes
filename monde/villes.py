@@ -8,7 +8,14 @@ Pays déjà réglés (pays.json) : leurs niveaux administratifs. Partout ailleur
      un morceau de moins de 8 km² laisse la place au territoire au-dessus ;
   3. une grande ville que son pays découpe en morceaux est réunie (grandes.py) ;
   4. là où aucune limite n'existe, le bâti continu autour du centre, lu dans les rues (formes.py) ;
-     un cercle selon la population seulement s'il n'y a aucune rue."""
+     un cercle selon la population seulement s'il n'y a aucune rue.
+
+Quartiers, en Europe (pays.json, « europe ») : la copie choisit elle-même les découpages à afficher et leurs noms ;
+  a. un niveau est gardé s'il a au moins deux morceaux et couvre au moins la moitié de la ville ; le plus large et le plus fin ;
+  b. une seule langue par niveau : le nom local s'il est en lettres latines, sinon sa version latine officielle,
+     sinon l'anglais, si tous les morceaux l'ont ; sinon le nom local ;
+  c. le mot administratif que les morceaux partagent est retiré, sauf s'il ne reste qu'un numéro ;
+  d. la ville porte le nom du lieu, pas celui de l'administration (« Göteborg », pas « Göteborgs Stad »)."""
 import collections, gzip, json, math, multiprocessing, os, re, struct, subprocess, sys, time, unicodedata
 import duckdb, numpy as np, shapely
 from babel import Locale
@@ -28,6 +35,64 @@ def say(k, v=None):
 def norm(s):
     s = unicodedata.normalize('NFKD', s or '').lower()
     return re.sub(r'[\W_]+', ' ', ''.join(c for c in s if not unicodedata.combining(c))).strip()
+
+def latin(s):
+    k = collections.Counter('latin' if 'LATIN' in unicodedata.name(ch, '') else 'autre' for ch in s or '' if ch.isalpha())
+    return not k or k.most_common(1)[0][0] == 'latin'
+
+def langue(noms):
+    """noms : [(local, {langue: nom})] d'un niveau. Une seule langue pour tous (règle b)."""
+    if all(latin(a) for a, _ in noms):
+        return [a for a, _ in noms]
+    for k, c in collections.Counter(k for _, d in noms for k in d if k.endswith('-Latn') and d[k]).most_common():
+        if c == len(noms):
+            return [d[k] for _, d in noms]
+    if all(d.get('en') for _, d in noms):
+        return [d['en'] for _, d in noms]
+    return [a for a, _ in noms]
+
+ROMAIN = re.compile(r'^[IVXLCDM]+\.?$')
+vrai = lambda t: sum(c.isalpha() for c in t) >= 3 and not ROMAIN.match(t)
+
+def sans_mot_commun(noms):
+    """Retire le ou les mots de début, puis de fin, que les morceaux partagent : tous, ou au moins 8 sur 10 s'ils sont
+    cinq ou plus. Rien n'est retiré s'il ne reste pas un vrai nom à chacun (« Municipio 1 » reste entier)."""
+    if len(noms) < 3:
+        return noms
+    T = [x.split() for x in noms]
+    for side in (0, 1):
+        end = lambda t, k: (t[k] if side == 0 else t[-1 - k]).lower()
+        firsts = collections.Counter(end(t, 0) for t in T if len(t) > 1)
+        if not firsts:
+            continue
+        top, c = firsts.most_common(1)[0]
+        if c < len(T) and (len(T) < 5 or c < .8 * len(T)):
+            continue
+        who = [i for i, t in enumerate(T) if len(t) > 1 and end(t, 0) == top]
+        k = 1
+        while all(len(T[i]) > k + 1 for i in who) and len({end(T[i], k) for i in who}) == 1:
+            k += 1
+        cut = {i: (T[i][k:] if side == 0 else T[i][:-k]) for i in who}
+        out = [' '.join(cut[i]).strip(' "«»„“”-–') if i in cut else ' '.join(t) for i, t in enumerate(T)]
+        if all(any(vrai(w) for w in c) for c in cut.values()) and all(out) and len(set(out)) == len(set(' '.join(t) for t in T)):
+            T = [o.split() for o in out]
+    return [' '.join(t) for t in T]
+
+LIENS = {'-', 'and', 'et', 'und', 'och', 'og', 'en', 'e', 'y', 'i', 'ja', 'ir', 'un', 'és', 'και', 'и', 'і', 'та'}
+
+def porte_le_nom(territoire, lieu):
+    """« Göteborgs Stad » porte le nom de « Göteborg » : le nom du lieu y tient, à deux lettres d'accord près.
+    Pas dans un nom double : « Ikast-Brande » n'est pas « Ikast »."""
+    mots = lambda t: norm(re.sub(r'[-–—/&]', ' - ', t or '').replace(' - ', ' liennn ')).replace('liennn', '-').split()
+    a, b = mots(territoire), mots(lieu)
+    if not b or len(''.join(b)) < 3 or a == b:
+        return False
+    for k in range(len(a) - len(b) + 1):
+        if a[k:k + len(b) - 1] == b[:-1] and a[k + len(b) - 1].startswith(b[-1]) and len(a[k + len(b) - 1]) - len(b[-1]) <= 2:
+            around = a[k - 1:k] + a[k + len(b):k + len(b) + 1]
+            if not LIENS & set(around):
+                return True
+    return False
 
 def tile(lon, lat, z):
     n = 1 << z
@@ -86,7 +151,7 @@ def dessiner(job):
 
 def main(source):
     conf = json.load(open(f'{HERE}/pays.json'))
-    known, forced = conf['pays'], set(conf['villes_designees'])
+    known, forced, europe = conf['pays'], set(conf['villes_designees']), set(conf['europe'])
     db = duckdb.connect()
     db.execute('INSTALL spatial; LOAD spatial;')
     ids, lv, names, wd, iso, geo = [], [], [], [], [], []
@@ -100,6 +165,11 @@ def main(source):
                 if x is None or x.is_empty:
                     continue
                 ids.append(r[0]); lv.append(r[1]); names.append((r[2], r[3], r[4])); wd.append(r[5]); iso.append(r[6]); geo.append(x)
+    latn = {}   # version en lettres latines d'un nom écrit autrement (« sr-Latn »)
+    for f in files:
+        for i, l, k, v in db.execute(f"""SELECT id, admin_level, e.key, e.value[1] FROM (SELECT id, admin_level, unnest(map_entries(names)) AS e
+          FROM '{f}' WHERE admin_level BETWEEN 4 AND 10) WHERE e.key LIKE '%-Latn'""").fetchall():
+            latn.setdefault((i, int(l)), {})[k] = v
     geo, lv, n = np.array(geo, dtype=object), np.array(lv), len(ids)
     bad = ~shapely.is_valid(geo)
     geo[bad] = shapely.make_valid(geo[bad])
@@ -323,6 +393,20 @@ def main(source):
     say('grandes villes', len(bilan))
     # Lieux habités hors de toute ville : leur bâti, sans mordre sur les villes ni sur les lieux déjà posés.
     have = np.array(list(taken))
+    # Europe, règle d : une ville prise par son niveau porte le nom de son lieu le plus peuplé, si elle porte déjà ce nom.
+    towns = np.array([i for i, r in enumerate(nodes) if r[0] in ('city', 'town') and where[i] >= 0 and iso[where[i]] in europe])
+    plain = np.array([x for x in have if x < n and x not in called and country[x] in europe])
+    first = {}
+    if len(towns) and len(plain):
+        for a, b in zip(*shapely.STRtree(npts[towns]).query(geo[plain], predicate='intersects')):
+            if plain[a] not in first or people(nodes[towns[b]]) > people(nodes[first[plain[a]]]):
+                first[plain[a]] = towns[b]
+    renamed = 0
+    for x, i in first.items():
+        r = nodes[i]
+        if any(porte_le_nom(t, v) for t in names[x] if t for v in r[1:4] if v):
+            called[x] = (people(r), r[2] or r[3] or r[1]); renamed += 1
+    say('villes renommées', renamed)
     cover = shapely.STRtree(geo[have])
     out_of = np.ones(len(nodes), bool)
     out_of[np.unique(cover.query(npts, predicate='intersects')[0])] = False
@@ -406,6 +490,37 @@ def main(source):
                 ok += mine
         if ok: parts[c] = ok
         else: del parts[c]
+    # Europe : le découpage affiché et ses noms sont choisis ici (règles a à c).
+    niveaux, surnom = {}, {}
+    for c in (c for c in have if country[c] in europe):
+        zone = geo[c]
+        ps = [x for x in parts.get(c, ()) if zone.contains(shapely.point_on_surface(geo[x])) and geo[x].area < .9 * zone.area]
+        if len(ps) > 1:   # noyé dans ses voisins du même niveau : écarté, du plus petit au plus grand
+            arr = np.array(ps); touch = collections.defaultdict(list)
+            for i, j in zip(*shapely.STRtree(geo[arr]).query(geo[arr], predicate='intersects')):
+                if i != j and lv[arr[i]] == lv[arr[j]]: touch[arr[i]].append(arr[j])
+            gone = set()
+            for x in sorted(ps, key=lambda x: geo[x].area):
+                others = [geo[y] for y in touch[x] if y not in gone]
+                if others and geo[x].intersection(shapely.union_all(others)).area >= .9 * geo[x].area:
+                    gone.add(x)
+            ps = [x for x in ps if x not in gone]
+        good = []
+        for l in sorted({int(lv[x]) for x in ps}):
+            mine = [x for x in ps if lv[x] == l]
+            if len(mine) >= 2 and shapely.union_all([geo[x].intersection(zone) for x in mine]).area >= .5 * zone.area:
+                good.append(l)
+        niveaux[c] = good[:1] + good[-1:] if len(good) > 1 else good
+        keep = []
+        for l in niveaux[c]:
+            mine = [x for x in ps if lv[x] == l]
+            raw = [(names[x][0], {**latn.get((ids[x], l), {}), 'en': names[x][2]}) for x in mine]
+            for x, nom in zip(mine, sans_mot_commun(langue(raw))):
+                surnom[c, x] = nom
+            keep += mine
+        if keep: parts[c] = keep
+        else: parts.pop(c, None)
+    say('découpages d\'Europe', [len(niveaux), sum(1 for v in niveaux.values() if v)])
     need = {ids[x] for x in have if x < n} | {ids[x] for p in parts.values() for x in p} | {ids[x] for _, _, keep in members.values() for x in keep}
     say('découpages', len(parts))
 
@@ -453,7 +568,8 @@ def main(source):
         own_id = f'n{nodes[members[x][0]][8]}' if x in members else ids[x]
         rec = {'code': f'{c}{own_id}', 'iso': c, 'pays': country_name.get(c, c), 'nom': called[x][1] if x in called else label(x), 'niveau': int(lv[x]), 'osm': None if x in members else int(ids[x]), 'km2': round(float(km2[x]), 1), 'regle': taken[x],
                'dept': [f'{c}-{ids[d]}', label(d)], 'region': label(r), 'contour': g,
-               'morceaux': [[int(ids[p]), int(lv[p]), label(p), shape(ids[p])] for p in parts.get(x, ())]}
+               'morceaux': [[int(ids[p]), int(lv[p]), surnom.get((x, p), label(p)), shape(ids[p])] for p in parts.get(x, ())]}
+        if x in niveaux: rec['niveaux'] = niveaux[x]
         above_of[c][0][rec['dept'][0]] = d; above_of[c][1].setdefault(rec['region'], set()).add(r)
         write(rec, geo[x].buffer(.0006).bounds, rep[x], float(km2[x])); done += 1; kinds[taken[x]] += 1
     for k, (i, g) in enumerate(circles):
@@ -519,7 +635,16 @@ def main(source):
         elif inc[i]:
             j, g = inc[i][0]; res.append([p[0], 'cercle' if j in ronds else 'bâti', [None, 0, nodes[j][2] or nodes[j][1], round(g.area * 12300 * math.cos(math.radians(p[4])), 1)], 0])
         else: res.append([p[0], None, None, 0])
-    json.dump({'essai': res, 'niveaux': auto, 'journal': log, 'grandes': bilan}, open('villes-essai.json', 'w'), ensure_ascii=False)
+    # Contrôle des quartiers : ville, niveaux retenus et noms pour les points d'essai d'Europe (et quelques autres).
+    quartiers = []
+    for nom, la, lo in json.load(open(f'{HERE}/europe-essai.json')):
+        inside = [have[j] for j in cover.query(shapely.Point(lo, la), predicate='intersects')]
+        if not inside:
+            quartiers.append([nom, None]); continue
+        x = min(inside, key=lambda x: km2[x]); by_level = collections.defaultdict(list)
+        for p in parts.get(x, ()): by_level[int(lv[p])].append(surnom.get((x, p), label(p)))
+        quartiers.append([nom, called[x][1] if x in called else label(x), niveaux.get(x), {l: sorted(v) for l, v in by_level.items()}])
+    json.dump({'essai': res, 'niveaux': auto, 'journal': log, 'grandes': bilan, 'quartiers': quartiers}, open('villes-essai.json', 'w'), ensure_ascii=False)
 
 if __name__ == '__main__':
     main(sys.argv[1])
