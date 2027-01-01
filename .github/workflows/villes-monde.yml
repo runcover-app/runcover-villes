@@ -58,6 +58,19 @@ jobs:
           done
           echo "fichiers non envoyés : $rate"
           [ "$rate" = 0 ]
+      - name: Retirer les fichiers de villes que cette copie ne produit plus (jamais plus de vingt, sinon on s'arrête)
+        run: |
+          n=$(ls villes/villes-*.rcv | wc -l)
+          [ "$n" -ge 300 ] || { echo "copie trop petite ($n fichiers) : rien n'est retiré"; exit 1; }
+          id=$(gh api "repos/$GH_REPO/releases/tags/$PUBLICATION" -q .id)
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" -q '.[].name' > /tmp/en-ligne.txt
+          : > /tmp/perimes.txt
+          while read -r a; do
+            case "$a" in villes-*-*.rcv) [ -f "villes/$a" ] || echo "$a" >> /tmp/perimes.txt ;; esac
+          done < /tmp/en-ligne.txt
+          p=$(wc -l < /tmp/perimes.txt); echo "fichiers en ligne : $(wc -l < /tmp/en-ligne.txt), périmés : $p"
+          [ "$p" -le 20 ] || { echo "trop de fichiers périmés : rien n'est retiré"; exit 1; }
+          while read -r a; do echo "retiré : $a"; gh release delete-asset "$PUBLICATION" "$a" -y; done < /tmp/perimes.txt
       - name: Ranger le contrôle
         if: always()
         run: |
