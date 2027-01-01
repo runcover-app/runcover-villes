@@ -11,9 +11,9 @@ Pays déjà réglés (pays.json) : leurs niveaux administratifs. Partout ailleur
      un cercle selon la population seulement s'il n'y a aucune rue.
 
 Quartiers, en Europe (pays.json, « europe ») : la copie choisit elle-même les découpages à afficher et leurs noms ;
-  a. un niveau est gardé s'il a au moins deux morceaux et couvre au moins la moitié de la ville ; le plus large et le plus fin ;
-  b. une seule langue par niveau : le nom local s'il est en lettres latines, sinon sa version latine officielle,
-     sinon l'anglais, si tous les morceaux l'ont ; sinon le nom local ;
+  a. un niveau est gardé s'il a au moins deux morceaux et couvre au moins les trois quarts des rues de la ville ; le plus large et le plus fin ;
+  b. chaque morceau prend son nom en lettres latines quand OpenStreetMap en a un : le nom local s'il l'est déjà,
+     sinon sa version latine officielle, sinon l'anglais ; à défaut, le nom local tel quel ;
   c. le mot administratif que les morceaux partagent est retiré, sauf s'il ne reste qu'un numéro ;
   d. la ville porte le nom du lieu, pas celui de l'administration (« Göteborg », pas « Göteborgs Stad »).
 Partout où la copie choisit : un quartier ne peut pas être la ville. Un découpage dont un morceau contient plus de
@@ -28,7 +28,7 @@ Un découpage doit aussi parler aux habitants ; sont refusés :
 Pays sans découpage officiel sous la commune (pays.json, « points ») : la règle a s'applique aussi ; une ville qu'elle
 laisse sans quartiers prend les grands quartiers qu'OpenStreetMap ne connaît que comme des points (place = suburb ou
 quarter), s'il y en a au moins trois et si la ville a au moins 300 km de rues : chaque rue va au point le plus
-proche, sur un seul niveau."""
+proche, sur un seul niveau. Les villes sans contour officiel, dessinées par leur bâti, suivent la même règle."""
 import collections, gzip, json, math, multiprocessing, os, re, struct, subprocess, sys, time, unicodedata
 import duckdb, numpy as np, shapely
 from babel import Locale
@@ -54,15 +54,17 @@ def latin(s):
     return not k or k.most_common(1)[0][0] == 'latin'
 
 def langue(noms):
-    """noms : [(local, {langue: nom})] d'un niveau. Une seule langue pour tous (règle b)."""
-    if all(latin(a) for a, _ in noms):
-        return [a for a, _ in noms]
-    for k, c in collections.Counter(k for _, d in noms for k in d if k.endswith('-Latn') and d[k]).most_common():
-        if c == len(noms):
-            return [d[k] for _, d in noms]
-    if all(d.get('en') for _, d in noms):
-        return [d['en'] for _, d in noms]
-    return [a for a, _ in noms]
+    """noms : [(local, {langue: nom})] d'un niveau. Chaque morceau prend son nom en lettres latines quand
+    OpenStreetMap en a un (règle b) : le nom local s'il l'est déjà, sinon sa version latine officielle, sinon
+    l'anglais ; à défaut, le nom local tel quel."""
+    ordre = [k for k, _ in collections.Counter(k for _, d in noms for k in d if k.endswith('-Latn') and d[k]).most_common()]
+    out = []
+    for a, d in noms:
+        if latin(a):
+            out.append(a)
+        else:
+            out.append(next((d[k] for k in ordre if d.get(k)), None) or d.get('en') or a)
+    return out
 
 ROMAIN = re.compile(r'^[IVXLCDM]+\.?$')
 vrai = lambda t: sum(c.isalpha() for c in t) >= 3 and not ROMAIN.match(t)
@@ -107,6 +109,16 @@ def porte_le_nom(territoire, lieu):
                 return True
     return False
 
+def cellules(zone, points):
+    """Chaque point reçoit ce qui est plus près de lui que des autres, dans la ville."""
+    cells = shapely.voronoi_polygons(shapely.MultiPoint([(q[2], q[3]) for q in points]), extend_to=zone.envelope).geoms
+    at, out = shapely.STRtree(list(cells)), []
+    for q in points:
+        hit = at.query(shapely.Point(q[2], q[3]), predicate='intersects')
+        piece = packed(shapely.simplify(cells[int(hit[0])].intersection(zone), .00003)) if len(hit) else []
+        if piece: out.append([-int(q[0]), 10, q[1], piece])
+    return out
+
 SERIE = re.compile(r'^([a-z]|\d{1,4}|[ivxlc]{1,6})$')
 
 def tranches(noms):
@@ -123,6 +135,13 @@ def tranches(noms):
     if len(series) < 3:
         return 0
     return len({i for v in series.values() for i, _ in v}) / len(noms)
+
+def couverture(zone, morceaux, table):
+    """Part des rues de la ville que le découpage couvre. Sous 300 km de rues, la mesure par carrés z14 n'est pas
+    assez fine : la part de la surface en tient lieu."""
+    ensemble = shapely.union_all([g.intersection(zone) for g in morceaux])
+    km = longueur({-1: zone, 0: ensemble}, table)
+    return km[0] / km[-1] if km[-1] >= 300 else ensemble.area / zone.area
 
 def plus_grande_part(zone, morceaux, table):
     """Part des kilomètres de rues de la ville que contient le morceau qui en a le plus. 0 si la ville a moins de
@@ -529,7 +548,7 @@ def main(source):
         ok = []
         for l, group in collections.Counter(int(lv[x]) for x in parts[c]).items():
             mine = [x for x in parts[c] if lv[x] == l]
-            if group >= 2 and sum(km2[x] for x in mine) >= .25 * km2[c] and group <= 400:
+            if group >= 2 and group <= 400 and (country[c] in europe or country[c] in semes or sum(km2[x] for x in mine) >= .25 * km2[c]):
                 ok += mine
         if ok: parts[c] = ok
         else: del parts[c]
@@ -552,7 +571,7 @@ def main(source):
         good = []
         for l in sorted({int(lv[x]) for x in ps}):
             mine = [x for x in ps if lv[x] == l]
-            if len(mine) >= 2 and shapely.union_all([geo[x].intersection(zone) for x in mine]).area >= .5 * zone.area:
+            if len(mine) >= 2 and couverture(zone, [geo[x] for x in mine], table) >= .75:
                 if tranches([names[x][0] for x in mine]) > .5:   # découpage électoral ou statistique : des tranches de lieux
                     refus[c, l] = 'tranches'
                 elif sum((ids[x], l) in lieudit for x in mine) > .5 * len(mine):   # terres nommées, pas des quartiers
@@ -577,7 +596,7 @@ def main(source):
         else: parts.pop(c, None)
     say('découpages d\'Europe', [len(niveaux), sum(1 for v in niveaux.values() if v), dict(collections.Counter(refus.values()))])
     # Pays « points » : les villes restées sans quartiers prennent les grands quartiers posés comme points.
-    semis = {}
+    semis, semis_bati = {}, {}
     if semes:
         rows = db.execute(f"""SELECT id, name, (bbox.xmin + bbox.xmax) / 2, (bbox.ymin + bbox.ymax) / 2, names['en'] FROM '{source}/lieux.parquet'
           WHERE type = 'node' AND place IN ('suburb', 'quarter') AND name IS NOT NULL AND bbox.xmin IS NOT NULL""").fetchall()
@@ -586,7 +605,7 @@ def main(source):
         if rows and len(bare):
             for a, b in zip(*shapely.STRtree(shapely.points([(q[2], q[3]) for q in rows])).query(geo[bare], predicate='intersects')):
                 inside[bare[a]].append(b)
-        for c, found in inside.items():
+        def choisis(zone, found, pays):
             seen, keep = set(), []
             for j in sorted(found, key=lambda j: rows[j][0]):   # un seul point par nom et par endroit
                 key, spot = norm(rows[j][1]), (round(rows[j][2], 5), round(rows[j][3], 5))
@@ -594,13 +613,27 @@ def main(source):
                     seen |= {key, spot}; keep.append(rows[j])
             # Réservé aux villes d'au moins 300 km de rues : en dessous, ces points sont des résidences ou des
             # lieux-dits groupés, qui se partageraient la commune n'importe comment.
-            if len(keep) >= 3 and longueur({-1: geo[c]}, table)[-1] >= 300:
-                cells = shapely.voronoi_polygons(shapely.MultiPoint([(q[2], q[3]) for q in keep]), extend_to=geo[c].envelope).geoms
-                if plus_grande_part(geo[c], [v.intersection(geo[c]) for v in cells], table) <= .5:
-                    if country[c] in europe:   # même règle de langue que pour les découpages officiels
+            if len(keep) >= 3 and longueur({-1: zone}, table)[-1] >= 300:
+                cells = shapely.voronoi_polygons(shapely.MultiPoint([(q[2], q[3]) for q in keep]), extend_to=zone.envelope).geoms
+                if plus_grande_part(zone, [v.intersection(zone) for v in cells], table) <= .5:
+                    if pays in europe:   # même règle de langue que pour les découpages officiels
                         keep = [(q[0], nom, q[2], q[3]) for q, nom in zip(keep, langue([(q[1], {'en': q[4]}) for q in keep]))]
-                    semis[c] = keep; niveaux[c] = [10]
-    say('villes à points', len(semis))
+                    return keep
+        for c, found in inside.items():
+            keep = choisis(geo[c], found, country[c])
+            if keep:
+                semis[c] = keep; niveaux[c] = [10]
+        # Les villes sans contour officiel, dessinées par leur bâti, suivent la même règle.
+        libres = [k for k, (i, g) in enumerate(circles) if iso[where[i]] in semes and i not in ronds]
+        if rows and libres:
+            dedans = collections.defaultdict(list)
+            for a, b in zip(*shapely.STRtree(shapely.points([(q[2], q[3]) for q in rows])).query(np.array([circles[k][1] for k in libres], dtype=object), predicate='intersects')):
+                dedans[libres[a]].append(b)
+            for k, found in dedans.items():
+                keep = choisis(circles[k][1], found, iso[where[circles[k][0]]])
+                if keep:
+                    semis_bati[k] = keep
+    say('villes à points', [len(semis), len(semis_bati)])
     need = {ids[x] for x in have if x < n} | {ids[x] for p in parts.values() for x in p} | {ids[x] for _, _, keep in members.values() for x in keep}
     say('découpages', len(parts))
 
@@ -650,14 +683,8 @@ def main(source):
                'dept': [f'{c}-{ids[d]}', label(d)], 'region': label(r), 'contour': g,
                'morceaux': [[int(ids[p]), int(lv[p]), surnom.get((x, p), label(p)), shape(ids[p])] for p in parts.get(x, ())]}
         if x in niveaux: rec['niveaux'] = niveaux[x]
-        if x in semis:   # chaque point reçoit ce qui est plus près de lui que des autres, dans la ville
-            zone = unpacked(g)
-            cells = shapely.voronoi_polygons(shapely.MultiPoint([(q[2], q[3]) for q in semis[x]]), extend_to=zone.envelope).geoms
-            at = shapely.STRtree(list(cells))
-            for q in semis[x]:
-                hit = at.query(shapely.Point(q[2], q[3]), predicate='intersects')
-                piece = packed(shapely.simplify(cells[int(hit[0])].intersection(zone), .00003)) if len(hit) else []
-                if piece: rec['morceaux'].append([-int(q[0]), 10, q[1], piece])
+        if x in semis:
+            rec['morceaux'] += cellules(unpacked(g), semis[x])
         above_of[c][0][rec['dept'][0]] = d; above_of[c][1].setdefault(rec['region'], set()).add(r)
         write(rec, geo[x].buffer(.0006).bounds, rep[x], float(km2[x])); done += 1; kinds[taken[x]] += 1
     for k, (i, g) in enumerate(circles):
@@ -670,6 +697,8 @@ def main(source):
         rec = {'code': code, 'iso': c, 'pays': country_name.get(c, c), 'nom': nom, 'niveau': 0, 'osm': None, 'km2': round(area, 1), 'regle': 'cercle' if i in ronds else 'bâti',
                'dept': [f'{c}-{ids[d]}', label(d)] if d is not None else [f'{c}-0', country_name.get(c, c)], 'region': label(up) if up is not None else country_name.get(c, c),
                'contour': packed(g), 'morceaux': []}
+        if k in semis_bati:
+            rec['niveaux'] = [10]; rec['morceaux'] = cellules(g, semis_bati[k])
         if d is not None: above_of[c][0][rec['dept'][0]] = d
         if up is not None: above_of[c][1].setdefault(rec['region'], set()).add(up)
         write(rec, g.bounds, shapely.Point(r[6], r[7]), area); kinds[rec['regle']] += 1
