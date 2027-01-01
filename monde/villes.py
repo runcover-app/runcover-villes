@@ -23,6 +23,8 @@ Un découpage doit aussi parler aux habitants ; sont refusés :
   - les tranches : la majorité des morceaux sont le même lieu à une lettre ou un numéro près (« Pembroke East A »,
     « Pembroke East B » : découpage électoral), pour trois lieux au moins. Une numérotation de la ville entière
     (« Municipio IV », « Kreis 3 », arrondissements) n'en est pas une et reste ;
+  - les grandes numérotations : plus de trente morceaux, dont la majorité ne sont qu'un même mot suivi d'un numéro
+    (« Ward 1 » à « Ward 195 ») ; jusqu'à trente, la numérotation reste (arrondissements, « Municipio IV ») ;
   - les lieux-dits : la majorité des morceaux sont eux-mêmes des lieux-dits (place = locality), terres nommées ;
   - le doublon : de deux niveaux qui découpent la ville pareil, seul le plus bas reste (« Brooklyn », pas « Kings County »).
 
@@ -135,6 +137,18 @@ def porte_le_nom(territoire, lieu):
             if not LIENS & set(around):
                 return True
     return False
+
+CHIFFRE = re.compile(r'^(\d{1,4}|[ivxlc]{1,6})$')
+
+def numerotation(noms):
+    """Part des morceaux qui ne sont qu'un même mot suivi d'un numéro (« Ward 1 », « Ward 2 »…)."""
+    cles = collections.Counter()
+    for nom in noms:
+        t = norm(nom).split()
+        for k, mot in enumerate(t):
+            if CHIFFRE.match(mot) and len(t) > 1:
+                cles[tuple(t[:k] + ['#'] + t[k + 1:])] += 1; break
+    return max(cles.values(), default=0) / len(noms)
 
 def cellules(zone, points):
     """Chaque point reçoit ce qui est plus près de lui que des autres, dans la ville."""
@@ -601,6 +615,8 @@ def main(source):
             if len(mine) >= 2 and couverture(zone, [geo[x] for x in mine], table) >= .75:
                 if tranches([names[x][0] for x in mine]) > .5:   # découpage électoral ou statistique : des tranches de lieux
                     refus[c, l] = 'tranches'
+                elif len(mine) > 30 and numerotation([names[x][0] for x in mine]) > .5:   # « Ward 1 » à « Ward 195 »
+                    refus[c, l] = 'numéros'
                 elif sum((ids[x], l) in lieudit for x in mine) > .5 * len(mine):   # terres nommées, pas des quartiers
                     refus[c, l] = 'lieux-dits'
                 elif plus_grande_part(zone, [geo[x] for x in mine], table) <= .5:   # un quartier ne peut pas être la ville
