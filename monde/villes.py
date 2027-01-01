@@ -18,6 +18,12 @@ Quartiers, en Europe (pays.json, « europe ») : la copie choisit elle-même les
   d. la ville porte le nom du lieu, pas celui de l'administration (« Göteborg », pas « Göteborgs Stad »).
 Partout où la copie choisit : un quartier ne peut pas être la ville. Un découpage dont un morceau contient plus de
 la moitié des kilomètres de rues de la ville est refusé (villes d'au moins 300 km de rues).
+Un découpage doit aussi parler aux habitants ; sont refusés :
+  - les tranches : la majorité des morceaux sont le même lieu à une lettre ou un numéro près (« Pembroke East A »,
+    « Pembroke East B » : découpage électoral), pour trois lieux au moins. Une numérotation de la ville entière
+    (« Municipio IV », « Kreis 3 », arrondissements) n'en est pas une et reste ;
+  - les lieux-dits : la majorité des morceaux sont eux-mêmes des lieux-dits (place = locality), terres nommées ;
+  - le doublon : de deux niveaux qui découpent la ville pareil, seul le plus bas reste (« Brooklyn », pas « Kings County »).
 
 Pays sans découpage officiel sous la commune (pays.json, « points ») : la règle a s'applique aussi ; une ville qu'elle
 laisse sans quartiers prend les grands quartiers qu'OpenStreetMap ne connaît que comme des points (place = suburb ou
@@ -100,6 +106,23 @@ def porte_le_nom(territoire, lieu):
             if not LIENS & set(around):
                 return True
     return False
+
+SERIE = re.compile(r'^([a-z]|\d{1,4}|[ivxlc]{1,6})$')
+
+def tranches(noms):
+    """Part des morceaux qui sont des tranches d'un lieu : même nom qu'un autre morceau à une lettre ou un numéro près
+    (« Pembroke East A », « Pembroke East B »). Nulle s'il y a moins de trois lieux ainsi tranchés : un seul mot suivi
+    d'un numéro (« Municipio IV », « Kreis 3 ») est une numérotation de la ville, pas des tranches."""
+    cles = collections.defaultdict(set)
+    for i, nom in enumerate(noms):
+        t = norm(nom).split()
+        for k, mot in enumerate(t):
+            if SERIE.match(mot) and len(t) > 1:
+                cles[tuple(t[:k] + ['#'] + t[k + 1:])].add((i, mot))
+    series = {c: v for c, v in cles.items() if len({m for _, m in v}) >= 2}
+    if len(series) < 3:
+        return 0
+    return len({i for v in series.values() for i, _ in v}) / len(noms)
 
 def plus_grande_part(zone, morceaux, table):
     """Part des kilomètres de rues de la ville que contient le morceau qui en a le plus. 0 si la ville a moins de
@@ -187,6 +210,9 @@ def main(source):
         for i, l, k, v in db.execute(f"""SELECT id, admin_level, e.key, e.value[1] FROM (SELECT id, admin_level, unnest(map_entries(names)) AS e
           FROM '{f}' WHERE admin_level BETWEEN 4 AND 10) WHERE e.key LIKE '%-Latn'""").fetchall():
             latn.setdefault((i, int(l)), {})[k] = v
+    lieudit = set()   # contours qui sont eux-mêmes des lieux-dits (place=locality) : terres nommées, pas des quartiers
+    for f in files:
+        lieudit |= set(db.execute(f"SELECT id, admin_level FROM '{f}' WHERE admin_level BETWEEN 7 AND 10 AND place = 'locality'").fetchall())
     geo, lv, n = np.array(geo, dtype=object), np.array(lv), len(ids)
     bad = ~shapely.is_valid(geo)
     geo[bad] = shapely.make_valid(geo[bad])
@@ -508,7 +534,7 @@ def main(source):
         if ok: parts[c] = ok
         else: del parts[c]
     # Europe : le découpage affiché et ses noms sont choisis ici (règles a à c).
-    niveaux, surnom = {}, {}
+    niveaux, surnom, refus = {}, {}, {}
     table = np.frombuffer(gzip.decompress(open(f'{source}/longueurs.bin', 'rb').read()), dtype='<u4').reshape(-1, 2)
     for c in (c for c in have if country[c] in europe or country[c] in semes):
         zone = geo[c]
@@ -527,8 +553,17 @@ def main(source):
         for l in sorted({int(lv[x]) for x in ps}):
             mine = [x for x in ps if lv[x] == l]
             if len(mine) >= 2 and shapely.union_all([geo[x].intersection(zone) for x in mine]).area >= .5 * zone.area:
-                if plus_grande_part(zone, [geo[x] for x in mine], table) <= .5:   # un quartier ne peut pas être la ville
+                if tranches([names[x][0] for x in mine]) > .5:   # découpage électoral ou statistique : des tranches de lieux
+                    refus[c, l] = 'tranches'
+                elif sum((ids[x], l) in lieudit for x in mine) > .5 * len(mine):   # terres nommées, pas des quartiers
+                    refus[c, l] = 'lieux-dits'
+                elif plus_grande_part(zone, [geo[x] for x in mine], table) <= .5:   # un quartier ne peut pas être la ville
                     good.append(l)
+        for a, b in zip(good, good[1:]):   # deux niveaux qui découpent la ville pareil : le plus bas, plus proche de l'usage
+            A, B = [geo[x] for x in ps if lv[x] == a], [geo[x] for x in ps if lv[x] == b]
+            if len(A) == len(B) and all(max(g.intersection(h).area / g.union(h).area for h in B) >= .9 for g in A):
+                refus[c, a] = 'doublon'
+        good = [l for l in good if refus.get((c, l)) != 'doublon']
         niveaux[c] = good[:1] + good[-1:] if len(good) > 1 else good
         keep = []
         for l in niveaux[c]:
@@ -540,7 +575,7 @@ def main(source):
             keep += mine
         if keep: parts[c] = keep
         else: parts.pop(c, None)
-    say('découpages d\'Europe', [len(niveaux), sum(1 for v in niveaux.values() if v)])
+    say('découpages d\'Europe', [len(niveaux), sum(1 for v in niveaux.values() if v), dict(collections.Counter(refus.values()))])
     # Pays « points » : les villes restées sans quartiers prennent les grands quartiers posés comme points.
     semis = {}
     if semes:
