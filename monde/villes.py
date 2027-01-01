@@ -14,7 +14,8 @@ Quartiers, en Europe (pays.json, « europe ») : la copie choisit elle-même les
   a. un niveau est gardé s'il a au moins deux morceaux et couvre au moins les trois quarts des rues de la ville ; le plus large et le plus fin ;
   b. chaque morceau prend son nom en lettres latines quand OpenStreetMap en a un : le nom local s'il l'est déjà,
      sinon sa version latine officielle, sinon l'anglais ; à défaut, le nom local tel quel ;
-  c. le mot administratif que les morceaux partagent est retiré, sauf s'il ne reste qu'un numéro ;
+  c. le mot administratif que les morceaux partagent est retiré, avec le mot de liaison qui le suit (« Arrondissement
+     de Gueliz » → « Gueliz »), sauf s'il ne reste qu'un numéro ;
   d. la ville porte le nom du lieu, pas celui de l'administration (« Göteborg », pas « Göteborgs Stad »).
 Partout où la copie choisit : un quartier ne peut pas être la ville. Un découpage dont un morceau contient plus de
 la moitié des kilomètres de rues de la ville est refusé (villes d'au moins 300 km de rues).
@@ -53,14 +54,36 @@ def latin(s):
     k = collections.Counter('latin' if 'LATIN' in unicodedata.name(ch, '') else 'autre' for ch in s or '' if ch.isalpha())
     return not k or k.most_common(1)[0][0] == 'latin'
 
+def partie_latine(s):
+    """« Agdal-Riyad مقاطعة أكدال الرياض » → « Agdal-Riyad » : d'un nom écrit en plusieurs écritures à la suite, la partie
+    en lettres latines. None si le nom n'en mêle pas, ou s'il n'y reste pas un vrai nom."""
+    mots = (s or '').split()
+    sorte = lambda m: {('latin' if 'LATIN' in unicodedata.name(ch, '') else 'autre') for ch in m if ch.isalpha()}
+    k = [sorte(m) for m in mots]
+    if not any(x == {'latin'} for x in k) or not any('autre' in x for x in k):
+        return None
+    suites, cur = [], []   # la plus longue suite de mots latins : les chiffres de l'autre écriture n'en sont pas
+    for m, x in zip(mots, k):
+        if 'autre' in x:
+            suites.append(cur); cur = []
+        else:
+            cur.append(m)
+    garde = max(suites + [cur], key=lambda g: sum(ch.isalpha() for m in g for ch in m))
+    while garde and not any(ch.isalnum() for ch in garde[-1]): garde.pop()
+    while garde and not any(ch.isalnum() for ch in garde[0]): garde.pop(0)
+    out = ' '.join(garde).strip(' -–—/|()[]')
+    return out if sum(ch.isalpha() for ch in out) >= 3 else None
+
 def langue(noms):
     """noms : [(local, {langue: nom})] d'un niveau. Chaque morceau prend son nom en lettres latines quand
-    OpenStreetMap en a un (règle b) : le nom local s'il l'est déjà, sinon sa version latine officielle, sinon
-    l'anglais ; à défaut, le nom local tel quel."""
+    OpenStreetMap en a un (règle b) : le nom local s'il l'est déjà, ou sa partie latine s'il mêle plusieurs écritures,
+    sinon sa version latine officielle, sinon l'anglais ; à défaut, le nom local tel quel."""
     ordre = [k for k, _ in collections.Counter(k for _, d in noms for k in d if k.endswith('-Latn') and d[k]).most_common()]
     out = []
     for a, d in noms:
-        if latin(a):
+        if partie_latine(a):
+            out.append(partie_latine(a))
+        elif latin(a):
             out.append(a)
         else:
             out.append(next((d[k] for k in ordre if d.get(k)), None) or d.get('en') or a)
@@ -68,6 +91,8 @@ def langue(noms):
 
 ROMAIN = re.compile(r'^[IVXLCDM]+\.?$')
 vrai = lambda t: sum(c.isalpha() for c in t) >= 3 and not ROMAIN.match(t)
+
+LIAISON = re.compile(r"^(de la |de l['’]|de los |de las |de |d['’]|du |des |del |della |dello |dei |degli |di |da |do |dos |das |of the |of |von |van )", re.I)
 
 def sans_mot_commun(noms):
     """Retire le ou les mots de début, puis de fin, que les morceaux partagent : tous, ou au moins 8 sur 10 s'ils sont
@@ -88,6 +113,8 @@ def sans_mot_commun(noms):
         while all(len(T[i]) > k + 1 for i in who) and len({end(T[i], k) for i in who}) == 1:
             k += 1
         cut = {i: (T[i][k:] if side == 0 else T[i][:-k]) for i in who}
+        if side == 0:   # le mot de liaison part avec le mot retiré : « Arrondissement de Gueliz » → « Gueliz »
+            cut = {i: (LIAISON.sub('', ' '.join(c)).split() or c) for i, c in cut.items()}
         out = [' '.join(cut[i]).strip(' "«»„“”-–') if i in cut else ' '.join(t) for i, t in enumerate(T)]
         if all(any(vrai(w) for w in c) for c in cut.values()) and all(out) and len(set(out)) == len(set(' '.join(t) for t in T)):
             T = [o.split() for o in out]
