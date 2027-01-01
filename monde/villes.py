@@ -797,10 +797,16 @@ def main(source):
         else: res.append([p[0], None, None, 0])
     # Contrôle des quartiers : ville, niveaux retenus et noms pour les points d'essai d'Europe (et quelques autres).
     quartiers = []
+    ronde = shapely.STRtree([g for _, g in circles]) if circles else None
     for nom, la, lo in json.load(open(f'{HERE}/europe-essai.json')):
         inside = [have[j] for j in cover.query(shapely.Point(lo, la), predicate='intersects')]
-        if not inside:
-            quartiers.append([nom, None]); continue
+        if not inside:   # pas de ville à contour officiel ici : celle que la copie a dessinée par son bâti, s'il y en a une
+            ks = [int(k) for k in ronde.query(shapely.Point(lo, la), predicate='intersects')] if ronde is not None else []
+            if not ks:
+                quartiers.append([nom, None]); continue
+            k = min(ks, key=lambda k: circles[k][1].area); r = nodes[circles[k][0]]
+            pts = sorted(q[1] for q in semis_bati.get(k, ()))
+            quartiers.append([nom, r[2] or r[3] or r[1], [10] if pts else [], {10: pts} if pts else {}]); continue
         x = min(inside, key=lambda x: km2[x]); by_level = collections.defaultdict(list)
         for p in parts.get(x, ()): by_level[int(lv[p])].append(surnom.get((x, p), label(p)))
         if x in semis: by_level[10] = [q[1] for q in semis[x]]
