@@ -21,7 +21,8 @@ la moitié des kilomètres de rues de la ville est refusé (villes d'au moins 30
 
 Pays sans découpage officiel sous la commune (pays.json, « points ») : la règle a s'applique aussi ; une ville qu'elle
 laisse sans quartiers prend les grands quartiers qu'OpenStreetMap ne connaît que comme des points (place = suburb ou
-quarter), s'il y en a au moins trois : chaque rue va au point le plus proche, sur un seul niveau."""
+quarter), s'il y en a au moins trois et si la ville a au moins 300 km de rues : chaque rue va au point le plus
+proche, sur un seul niveau."""
 import collections, gzip, json, math, multiprocessing, os, re, struct, subprocess, sys, time, unicodedata
 import duckdb, numpy as np, shapely
 from babel import Locale
@@ -556,7 +557,9 @@ def main(source):
                 key, spot = norm(rows[j][1]), (round(rows[j][2], 5), round(rows[j][3], 5))
                 if key and key not in seen and spot not in seen:
                     seen |= {key, spot}; keep.append(rows[j])
-            if len(keep) >= 3:
+            # Réservé aux villes d'au moins 300 km de rues : en dessous, ces points sont des résidences ou des
+            # lieux-dits groupés, qui se partageraient la commune n'importe comment.
+            if len(keep) >= 3 and longueur({-1: geo[c]}, table)[-1] >= 300:
                 cells = shapely.voronoi_polygons(shapely.MultiPoint([(q[2], q[3]) for q in keep]), extend_to=geo[c].envelope).geoms
                 if plus_grande_part(geo[c], [v.intersection(geo[c]) for v in cells], table) <= .5:
                     if country[c] in europe:   # même règle de langue que pour les découpages officiels
