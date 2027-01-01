@@ -2,7 +2,11 @@
 passe devant ses arrondissements. Une seule règle, partout, sans liste de villes :
   - la ville centre porte un autre nom que la grande ville, et un territoire au-dessus porte le bon ;
   - assez petit, ce territoire est la ville ; s'il couvre toute une province, la ville est la réunion de
-    ses districts en pleine ville, de proche en proche depuis le centre."""
+    ses districts en pleine ville, de proche en proche depuis le centre ;
+  - un territoire qui ne porte qu'une partie du nom et ne peut pas contenir la ville (plus de 20 000 habitants
+    au km²) en est un morceau : la ville est la réunion de ses voisins de même niveau qui portent aussi son nom
+    (« Ibadan North », « Ibadan South West »…), dans le même territoire au-dessus et en pleine ville ; à défaut,
+    celle des morceaux en pleine ville du territoire au-dessus qui porte son nom (Kano, Amman, Lagos)."""
 import collections, math
 import numpy as np, shapely
 from formes import urbain
@@ -13,6 +17,7 @@ MIN = 8
 PEUPLEE = 200000   # habitants : au moins, pour être une grande ville
 DENSITE = 4000     # habitants par km² de pleine ville : au-delà, ce n'est plus la ville
 MORCEAU = 2500     # km² : au plus, pour un morceau de ville, si le pays en trace de plus petits
+SERREE = 20000     # habitants par km² : au-delà, le territoire ne peut pas contenir la ville, c'en est un morceau
 
 def reperer(trame, cities, tree, use, taken, geo, lv, km2, wd, same):
     """`cities` : [(i, nœud, noms)], du plus peuplé au moins peuplé. Rend les villes à réunir :
@@ -27,15 +32,47 @@ def reperer(trame, cities, tree, use, taken, geo, lv, km2, wd, same):
         if now is None or (node[4] and wd[now] == node[4]):
             continue
         match = {x: 3 if node[4] and wd[x] == node[4] else same(x, node, mine) for x in around}
+
+        def freres(x):
+            """Les voisins de même niveau qui portent aussi le nom de la ville, dans le même territoire au-dessus
+            et en pleine ville, de proche en proche : les autres morceaux de la ville."""
+            above = next((y for y in around if lv[y] < lv[x] and km2[y] > km2[x]), None)
+            seuil = max(.2, .55 * urbain(trame, geo[x])[0])
+            keep, edge = {x}, {x}
+            while edge:
+                zone = shapely.union_all([geo[y] for y in edge]).buffer(.002)
+                edge = set()
+                for y in (use[j] for j in tree.query(zone, predicate='intersects')):
+                    if y in keep or lv[y] != lv[x] or not same(y, node, mine):
+                        continue
+                    if (above is None or shapely.intersects(geo[above], shapely.point_on_surface(geo[y]))) and urbain(trame, geo[y])[0] >= seuil:
+                        edge.add(y)
+                keep |= edge
+            return above, tuple(sorted(int(y) for y in keep))
         if match[now] >= 2:
             continue
         good = [x for x in around if match[x] and km2[x] >= MIN and km2[x] > km2[now] and lv[x] > 2]
         if match[now] == 1:
             # « Jakarta centre », « Alger-Centre » : un bout de la ville, pas la ville.
-            good = [x for x in good if ((match[x] == 3 and km2[now] < .15 * km2[x]) or (match[x] >= 2 and km2[now] < MIN))]
+            morceau = node[5] / max(km2[now], 1) > SERREE and not any(match[x] == 3 for x in good)
+            if morceau:
+                # « Ibadan South West », « Lahore City Tehsil » : la ville ne tient pas dedans.
+                above, keep = freres(now)
+                # Réunis, ils doivent pouvoir la contenir ; sinon le territoire au-dessus qui porte son nom (Lagos).
+                large = node[5] / sum(km2[x] for x in keep) <= SERREE or not any(match[x] >= 2 for x in good)
+                if len(keep) > 1 and large:
+                    out.append((i, above if above is not None else now, keep)); continue
+            # Sinon le territoire au-dessus : celui du même identifiant, ou celui du même nom si le bout est minuscule
+            # ou ne peut pas contenir la ville.
+            good = [x for x in good if ((match[x] == 3 and km2[now] < .15 * km2[x]) or (match[x] >= 2 and (km2[now] < MIN or morceau)))]
         if not good:
             continue
         top = max(good, key=lambda x: (match[x], -km2[x]))
+        if match[top] == 1:
+            # « Nouakchott-Ouest » : le territoire au-dessus n'est lui-même qu'un morceau s'il a des frères.
+            above, keep = freres(top)
+            if len(keep) > 1:
+                out.append((i, above if above is not None else top, keep)); continue
         chain = [x for x in around if lv[x] > lv[top] and km2[x] < .9 * km2[top]]
         # Entier s'il est surtout en ville ; un comté de campagne, lui, se réduit à la ville qu'il contient.
         if km2[top] <= ENTIERE and (not chain or urbain(trame, geo[top])[0] >= PLEIN):

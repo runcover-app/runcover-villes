@@ -452,8 +452,9 @@ def main(source):
     todo = grandes.reperer(main.trame, cities, wide_tree, wide, taken, geo, lv, km2, wd, same)
     main.aires = (wide_tree, wide, geo, lv, rep, km2)
     with multiprocessing.get_context('fork').Pool(os.cpu_count()) as pool:
-        jobs = {i: pool.apply_async(reunir, ((nodes[i], people(nodes[i]), top, level),)) for i, top, level in todo if level}
+        jobs = {i: pool.apply_async(reunir, ((nodes[i], people(nodes[i]), top, level),)) for i, top, level in todo if isinstance(level, int)}
         found = {i: j.get() for i, j in jobs.items()}
+    found.update({i: list(level) for i, top, level in todo if isinstance(level, tuple)})   # morceaux déjà désignés
     members, bilan, fresh, extra = {}, [], [], collections.defaultdict(list)
     def cells_of(shape):
         a, b, c, d = shape.bounds
