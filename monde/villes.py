@@ -16,6 +16,8 @@ Quartiers, en Europe (pays.json, « europe ») : la copie choisit elle-même les
      sinon l'anglais, si tous les morceaux l'ont ; sinon le nom local ;
   c. le mot administratif que les morceaux partagent est retiré, sauf s'il ne reste qu'un numéro ;
   d. la ville porte le nom du lieu, pas celui de l'administration (« Göteborg », pas « Göteborgs Stad »).
+Partout où la copie choisit : un quartier ne peut pas être la ville. Un découpage dont un morceau contient plus de
+la moitié des kilomètres de rues de la ville est refusé (villes d'au moins 300 km de rues).
 
 Pays sans découpage officiel sous la commune (pays.json, « points ») : la règle a s'applique aussi ; une ville qu'elle
 laisse sans quartiers prend les grands quartiers qu'OpenStreetMap ne connaît que comme des points (place = suburb ou
@@ -98,6 +100,12 @@ def porte_le_nom(territoire, lieu):
                 return True
     return False
 
+def plus_grande_part(zone, morceaux, table):
+    """Part des kilomètres de rues de la ville que contient le morceau qui en a le plus. 0 si la ville a moins de
+    300 km de rues : la mesure, faite par carrés z14, n'y est pas assez fine pour trancher."""
+    km = longueur({-1: zone, **dict(enumerate(morceaux))}, table)
+    return max(km[i] for i in range(len(morceaux))) / km[-1] if km[-1] >= 300 and morceaux else 0
+
 def tile(lon, lat, z):
     n = 1 << z
     r = math.radians(max(-85, min(85, lat)))
@@ -126,7 +134,9 @@ def unpacked(polygons):
 
 def longueur(areas, table):
     """Kilomètres de rues dans chaque territoire : somme des carrés z14 dont le centre est dedans."""
-    key, cum, out = table[:, 0].astype(np.int64), np.concatenate([[0], np.cumsum(table[:, 1], dtype=np.float64)]), {}
+    if longueur.memo[0] is not table:   # l'index de la table n'est construit qu'une fois
+        longueur.memo = (table, table[:, 0].astype(np.int64), np.concatenate([[0], np.cumsum(table[:, 1], dtype=np.float64)]))
+    key, cum, out = longueur.memo[1], longueur.memo[2], {}
     for x, g in areas.items():
         X, Y, ends = [], [], []
         for ring in shapely.get_rings(shapely.get_parts(g)):
@@ -146,6 +156,8 @@ def longueur(areas, table):
         at = np.searchsorted(key, row * 16384 + col)
         out[x] = float((cum[at[1::2]] - cum[at[0::2]]).sum() / 1000)
     return out
+
+longueur.memo = (None, None, None)
 
 def reunir(job):
     return grandes.reunir(main.trame, *job, *main.aires)
@@ -496,6 +508,7 @@ def main(source):
         else: del parts[c]
     # Europe : le découpage affiché et ses noms sont choisis ici (règles a à c).
     niveaux, surnom = {}, {}
+    table = np.frombuffer(gzip.decompress(open(f'{source}/longueurs.bin', 'rb').read()), dtype='<u4').reshape(-1, 2)
     for c in (c for c in have if country[c] in europe or country[c] in semes):
         zone = geo[c]
         ps = [x for x in parts.get(c, ()) if zone.contains(shapely.point_on_surface(geo[x])) and geo[x].area < .9 * zone.area]
@@ -513,7 +526,8 @@ def main(source):
         for l in sorted({int(lv[x]) for x in ps}):
             mine = [x for x in ps if lv[x] == l]
             if len(mine) >= 2 and shapely.union_all([geo[x].intersection(zone) for x in mine]).area >= .5 * zone.area:
-                good.append(l)
+                if plus_grande_part(zone, [geo[x] for x in mine], table) <= .5:   # un quartier ne peut pas être la ville
+                    good.append(l)
         niveaux[c] = good[:1] + good[-1:] if len(good) > 1 else good
         keep = []
         for l in niveaux[c]:
@@ -543,7 +557,9 @@ def main(source):
                 if key and key not in seen and spot not in seen:
                     seen |= {key, spot}; keep.append(rows[j])
             if len(keep) >= 3:
-                semis[c] = keep; niveaux[c] = [10]
+                cells = shapely.voronoi_polygons(shapely.MultiPoint([(q[2], q[3]) for q in keep]), extend_to=geo[c].envelope).geoms
+                if plus_grande_part(geo[c], [v.intersection(geo[c]) for v in cells], table) <= .5:
+                    semis[c] = keep; niveaux[c] = [10]
     say('villes à points', len(semis))
     need = {ids[x] for x in have if x < n} | {ids[x] for p in parts.values() for x in p} | {ids[x] for _, _, keep in members.values() for x in keep}
     say('découpages', len(parts))
