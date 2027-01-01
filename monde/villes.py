@@ -543,7 +543,7 @@ def main(source):
     # Pays « points » : les villes restées sans quartiers prennent les grands quartiers posés comme points.
     semis = {}
     if semes:
-        rows = db.execute(f"""SELECT id, name, (bbox.xmin + bbox.xmax) / 2, (bbox.ymin + bbox.ymax) / 2 FROM '{source}/lieux.parquet'
+        rows = db.execute(f"""SELECT id, name, (bbox.xmin + bbox.xmax) / 2, (bbox.ymin + bbox.ymax) / 2, names['en'] FROM '{source}/lieux.parquet'
           WHERE type = 'node' AND place IN ('suburb', 'quarter') AND name IS NOT NULL AND bbox.xmin IS NOT NULL""").fetchall()
         bare = np.array([c for c in have if country[c] in semes and not niveaux.get(c)])
         inside = collections.defaultdict(list)
@@ -559,6 +559,8 @@ def main(source):
             if len(keep) >= 3:
                 cells = shapely.voronoi_polygons(shapely.MultiPoint([(q[2], q[3]) for q in keep]), extend_to=geo[c].envelope).geoms
                 if plus_grande_part(geo[c], [v.intersection(geo[c]) for v in cells], table) <= .5:
+                    if country[c] in europe:   # même règle de langue que pour les découpages officiels
+                        keep = [(q[0], nom, q[2], q[3]) for q, nom in zip(keep, langue([(q[1], {'en': q[4]}) for q in keep]))]
                     semis[c] = keep; niveaux[c] = [10]
     say('villes à points', len(semis))
     need = {ids[x] for x in have if x < n} | {ids[x] for p in parts.values() for x in p} | {ids[x] for _, _, keep in members.values() for x in keep}
