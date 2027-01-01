@@ -466,6 +466,11 @@ def main(source):
         node, spot = nodes[i], shapely.Point(nodes[i][6], nodes[i][7])
         if any(shapely.intersects(g, spot) for _, g in extra[math.floor(spot.x), math.floor(spot.y)]):
             continue   # déjà un quartier d'une plus grande ville
+        region = top in taken and km2[top] > grandes.ENTIERE   # la région qui porte le nom de la ville (grandes.py)
+        if region and (not found.get(i) or people(node) / max(sum(km2[x] for x in found[i]), 1) > grandes.SERREE):
+            taken.pop(top)   # pas de morceaux pour la dessiner : son bâti
+            bilan.append([node[2] or node[3] or node[1], people(node), iso[where[i]] if where[i] >= 0 else '', 'bâti', 0])
+            continue
         if level is None:
             gone, shape, km = under(geo[top], km2[top]), geo[top], float(km2[top])
             for x in gone: taken.pop(x)
@@ -475,7 +480,7 @@ def main(source):
             if not keep:
                 continue
             shape = grandes.rassembler(shapely.union_all(geo[np.array(keep)]))
-            for x in {*under(shape, 1e9), *keep}: taken.pop(x, None)
+            for x in {*under(shape, 1e9), *keep, *([top] if region else [])}: taken.pop(x, None)
             x = n + len(members)
             members[x] = (i, top, keep)
             km = shape.area * 111.32 * 110.57 * math.cos(math.radians(spot.y))

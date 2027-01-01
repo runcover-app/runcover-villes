@@ -6,7 +6,11 @@ passe devant ses arrondissements. Une seule règle, partout, sans liste de ville
   - un territoire qui ne porte qu'une partie du nom et ne peut pas contenir la ville (plus de 20 000 habitants
     au km²) en est un morceau : la ville est la réunion de ses voisins de même niveau qui portent aussi son nom
     (« Ibadan North », « Ibadan South West »…), dans le même territoire au-dessus et en pleine ville ; à défaut,
-    celle des morceaux en pleine ville du territoire au-dessus qui porte son nom (Kano, Amman, Lagos)."""
+    celle des morceaux en pleine ville du territoire au-dessus qui porte son nom (Kano, Amman, Lagos) ;
+  - un territoire de plus de 3 000 km² qui porte le nom d'une grande ville est sa région, pas la ville (gouvernorat
+    de Médine, émirat de Dubaï, district de Lilongwe) : la ville est la réunion de ses morceaux en pleine ville ;
+    s'il n'y a pas de morceaux capables de la contenir, la région n'est plus une ville et la ville est dessinée
+    par son bâti, comme partout où aucune limite n'existe."""
 import collections, math
 import numpy as np, shapely
 from formes import urbain
@@ -49,6 +53,12 @@ def reperer(trame, cities, tree, use, taken, geo, lv, km2, wd, same):
                         edge.add(y)
                 keep |= edge
             return above, tuple(sorted(int(y) for y in keep))
+        if match[now] and km2[now] > ENTIERE:
+            # Le gouvernorat de Médine, l'émirat de Dubaï, le district de Lilongwe : la région qui porte le nom
+            # de la ville n'est pas la ville. Ses morceaux en pleine ville, ou son bâti s'il n'y en a pas.
+            chain = [x for x in around if lv[x] > lv[now] and km2[x] < .9 * km2[now]]
+            out.append((i, now, int(min([lv[x] for x in chain if km2[x] <= MORCEAU] or [lv[x] for x in chain])) if chain else 'bâti'))
+            continue
         if match[now] >= 2:
             continue
         good = [x for x in around if match[x] and km2[x] >= MIN and km2[x] > km2[now] and lv[x] > 2]
