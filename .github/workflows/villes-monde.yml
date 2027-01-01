@@ -44,7 +44,7 @@ jobs:
           assert not {g[2] for g in essai['grandes']} & {'FR', 'BE', 'CH', 'LU', 'MC', 'ES', 'PT', 'IT', 'DE', 'NL', 'AT', 'IE', 'PL', 'GR'}
           assert k['bâti'] > 50000 and k.get('cercle', 0) < 5000
           E
-      - run: ls -l villes | awk '{s+=$5} END {print s, NR}'; for i in 1 2 3; do gh release upload "$PUBLICATION" villes/*.rcv villes/totaux.rct --clobber && break; sleep 30; done
+      - run: ls -l villes | awk '{s+=$5} END {print s, NR}'; ok=0; for i in 1 2 3 4 5 6; do gh release upload "$PUBLICATION" villes/*.rcv villes/totaux.rct --clobber && { ok=1; break; }; sleep 60; done; [ "$ok" = 1 ]
       - name: Ranger le contrôle
         if: always()
         run: |
